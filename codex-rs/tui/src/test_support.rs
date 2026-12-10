@@ -1,7 +1,5 @@
 //! Test-only helpers shared across the TUI crate.
 
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::LazyLock;
 
 use codex_models_manager::bundled_models_response;
@@ -19,6 +17,17 @@ pub(crate) static TEST_MODEL_PRESETS: LazyLock<Vec<ModelPreset>> = LazyLock::new
     ModelPreset::mark_default_by_picker_visibility(&mut presets);
     presets
 });
+
+/// Read client preferences from the fixture's layers, ignoring its resolved session fields.
+pub(crate) fn client_settings(
+    fixture: &crate::legacy_core::config::Config,
+) -> crate::local_settings::LocalSettings {
+    crate::local_settings::LocalSettings::from_layers(
+        &fixture.codex_home,
+        &fixture.config_layer_stack,
+    )
+    .expect("valid client settings in test fixture")
+}
 
 pub(crate) fn test_path_display(path: &str) -> String {
     test_path_buf(path).display().to_string()
@@ -56,17 +65,4 @@ where
         })
 }
 
-/// Construct a large test future outside its caller's poll frame before boxing it.
-/// `Box::pin(large_future())` can still reserve the future's full size on that stack.
-#[inline(never)]
-pub(crate) fn box_future<F: Future>(create: impl FnOnce() -> F) -> Pin<Box<F>> {
-    Box::pin(create())
-}
-
-// Keep boxed call sites shaped like ordinary calls, without closure indentation.
-macro_rules! boxed_future {
-    ($future:expr) => {
-        $crate::test_support::box_future(|| $future)
-    };
-}
-pub(crate) use boxed_future;
+pub(crate) use crate::boxed_future;

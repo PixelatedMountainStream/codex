@@ -36,6 +36,7 @@ use codex_protocol::config_types::CollaborationModeMask;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CoreResult;
 use codex_protocol::openai_models::ApplyPatchToolType;
+use codex_protocol::openai_models::CatalogModel;
 use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::openai_models::ModelPreset;
 use codex_protocol::openai_models::ModelVisibility;
@@ -136,7 +137,6 @@ impl OllamaModelsEndpoint {
         info.context_window = Some(window);
         // A default, not a cap: the config's `model_context_window` must be able to win.
         info.max_context_window = None;
-        info.used_fallback_model_metadata = false;
         if self.freeform_apply_patch {
             info.apply_patch_tool_type = Some(ApplyPatchToolType::Freeform);
         }
@@ -216,6 +216,30 @@ impl ModelsManager for LoadsOnDemand {
             .raw_model_catalog(refresh_strategy, http_client_factory)
     }
 
+    fn model_catalog_with_origins(
+        &self,
+        refresh_strategy: RefreshStrategy,
+        http_client_factory: HttpClientFactory,
+    ) -> ModelsManagerFuture<'_, Vec<CatalogModel>> {
+        self.0
+            .model_catalog_with_origins(refresh_strategy, http_client_factory)
+    }
+
+    fn needs_initialization(&self) -> bool {
+        self.0.needs_initialization()
+    }
+
+    fn ensure_initialized(
+        &self,
+        http_client_factory: HttpClientFactory,
+    ) -> ModelsManagerFuture<'_, ()> {
+        self.0.ensure_initialized(http_client_factory)
+    }
+
+    fn set_api_key_model_discovery_enabled(&self, enabled: bool) {
+        self.0.set_api_key_model_discovery_enabled(enabled);
+    }
+
     fn list_models(
         &self,
         refresh_strategy: RefreshStrategy,
@@ -266,7 +290,7 @@ impl ModelsManager for LoadsOnDemand {
         &'a self,
         model: &'a str,
         config: &'a ModelsManagerConfig,
-    ) -> ModelsManagerFuture<'a, ModelInfo> {
+    ) -> ModelsManagerFuture<'a, CatalogModel> {
         Box::pin(async move {
             self.ensure_loaded().await;
             self.0.get_model_info(model, config).await

@@ -8,9 +8,11 @@ fn windows_shell_guidance_description() -> String {
 
 #[test]
 fn exec_command_tool_matches_expected_spec() {
-    let tool = create_exec_command_tool(CommandToolOptions {
-        include_login_parameter: true,
-        exec_permission_approvals_enabled: false,
+    let tool = create_exec_command_tool(ExecCommandHandlerOptions {
+        include_windows_shell_guidance: cfg!(windows),
+        has_powershell: crate::shell::default_user_shell().shell_type
+            == crate::shell::ShellType::PowerShell,
+        ..Default::default()
     });
 
     let description = if cfg!(windows) {
@@ -66,7 +68,11 @@ fn exec_command_tool_matches_expected_spec() {
         (
             "login".to_string(),
             JsonSchema::boolean(Some(
-                    "True runs the shell with -l/-i semantics; false disables them. Defaults to true.".to_string(),
+                    if crate::shell::default_user_shell().shell_type == crate::shell::ShellType::PowerShell {
+                        "Login-shell startup. In PowerShell, false skips profiles. Keep them enabled for profile-defined commands, even unattended. Omit to inherit."
+                    } else {
+                        "Request login-shell startup. Omit to inherit."
+                    }.to_string(),
                 )),
         ),
     ]);
@@ -89,6 +95,26 @@ fn exec_command_tool_matches_expected_spec() {
             output_schema: Some(unified_exec_output_schema().into()),
         })
     );
+}
+
+#[test]
+fn login_description_follows_the_reported_shell() {
+    for (has_powershell, expected) in [
+        (false, "Request login-shell startup. Omit to inherit."),
+        (
+            true,
+            "Login-shell startup. In PowerShell, false skips profiles. Keep them enabled for profile-defined commands, even unattended. Omit to inherit.",
+        ),
+    ] {
+        let ToolSpec::Function(tool) = create_exec_command_tool(ExecCommandHandlerOptions {
+            has_powershell,
+            ..Default::default()
+        }) else {
+            panic!("expected a function tool")
+        };
+        let schema = serde_json::to_value(tool.parameters).unwrap();
+        assert_eq!(schema["properties"]["login"]["description"], expected);
+    }
 }
 
 #[test]
@@ -143,8 +169,11 @@ fn write_stdin_tool_matches_expected_spec() {
 
 #[test]
 fn request_permissions_tool_includes_full_permission_schema() {
-    let tool =
-        create_request_permissions_tool("Request extra permissions for this turn.".to_string());
+    let ToolSpec::Namespace(namespace) =
+        create_request_permissions_tool(/*per_environment_context*/ true)
+    else {
+        panic!("expected permissions namespace");
+    };
 
     let properties = BTreeMap::from([
         (
@@ -156,18 +185,17 @@ fn request_permissions_tool_includes_full_permission_schema() {
         (
             "environment_id".to_string(),
             JsonSchema::string(Some(
-                "Environment id from <environment_context>. Omit to use the primary environment."
-                    .to_string(),
+                "ID from <environment_context>. Required when more than one environment is attached.".to_string(),
             )),
         ),
         ("permissions".to_string(), permission_profile_schema()),
     ]);
 
     assert_eq!(
-        tool,
-        ToolSpec::Function(ResponsesApiTool {
+        namespace.tools,
+        vec![ResponsesApiNamespaceTool::Function(ResponsesApiTool {
             name: "request_permissions".to_string(),
-            description: "Request extra permissions for this turn.".to_string(),
+            description: "Request additional filesystem or network permissions from the user and wait for the client to grant a subset of the requested permission profile. `environment_id` is required when more than one environment is attached. Relative filesystem paths resolve against the selected environment cwd. Granted permissions apply automatically to later shell-like commands in the current turn, or for the rest of the session if the client approves them at session scope.".to_string(),
             strict: false,
             defer_loading: None,
             parameters: JsonSchema::object(
@@ -176,6 +204,6 @@ fn request_permissions_tool_includes_full_permission_schema() {
                 Some(false.into())
             ),
             output_schema: None,
-        })
+        })]
     );
 }

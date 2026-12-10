@@ -8,6 +8,8 @@ use crate::state::NetworkProxyState;
 use anyhow::Result;
 use chrono::SecondsFormat;
 use chrono::Utc;
+pub use codex_network_policy_types::NetworkDecisionSource;
+pub use codex_network_policy_types::NetworkPolicyDecision;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -58,42 +60,6 @@ impl NetworkProtocol {
             Self::HttpsConnect => "https_connect",
             Self::Socks5Tcp => "socks5_tcp",
             Self::Socks5Udp => "socks5_udp",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum NetworkPolicyDecision {
-    Deny,
-    Ask,
-}
-
-impl NetworkPolicyDecision {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Deny => "deny",
-            Self::Ask => "ask",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum NetworkDecisionSource {
-    BaselinePolicy,
-    ModeGuard,
-    ProxyState,
-    Decider,
-}
-
-impl NetworkDecisionSource {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::BaselinePolicy => "baseline_policy",
-            Self::ModeGuard => "mode_guard",
-            Self::ProxyState => "proxy_state",
-            Self::Decider => "decider",
         }
     }
 }
@@ -366,6 +332,18 @@ pub(crate) async fn evaluate_host_policy(
     decider: Option<&Arc<dyn NetworkPolicyDecider>>,
     request: &NetworkPolicyRequest,
 ) -> Result<NetworkDecision> {
+    evaluate_host_policy_for_dial(state, decider, request, /*dial*/ None).await
+}
+
+pub(crate) async fn evaluate_host_policy_for_dial(
+    state: &NetworkProxyState,
+    decider: Option<&Arc<dyn NetworkPolicyDecider>>,
+    request: &NetworkPolicyRequest,
+    dial: Option<(
+        &rama_net::address::HostWithPort,
+        &mut rama_core::extensions::Extensions,
+    )>,
+) -> Result<NetworkDecision> {
     let execution_id = state.execution_id();
     let host_decision = state.host_blocked(&request.host, request.port).await?;
     let (decision, policy_override) = match host_decision {
@@ -456,6 +434,20 @@ pub(crate) async fn evaluate_host_policy(
         },
     );
 
+    if let Some((target, extensions)) = dial
+        && matches!(decision, NetworkDecision::Allow)
+    {
+        let authorization = if policy_override {
+            HostAuthorization::Approved
+        } else {
+            HostAuthorization::RequireAllowlist
+        };
+        extensions.insert(crate::connect_policy::DialPolicy::new(
+            target,
+            authorization,
+            request,
+        ));
+    }
     Ok(decision)
 }
 
@@ -655,7 +647,6 @@ mod tests {
     use crate::runtime::ConfigState;
     use crate::runtime::NetworkProxyAuditMetadata;
     use crate::state::NetworkProxyConstraints;
-    use crate::state::build_config_state;
     use crate::state::network_proxy_state_for_policy;
     use pretty_assertions::assert_eq;
     use std::sync::Arc;
@@ -692,7 +683,7 @@ mod tests {
             ..NetworkProxyConfig::default()
         };
         let config = network;
-        let state = build_config_state(
+        let state = ConfigState::new(
             config,
             NetworkProxyConstraints::default(),
             crate::Platform::native(),

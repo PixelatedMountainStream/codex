@@ -1,7 +1,7 @@
 //! `codex-local`: seeds an isolated home and delegates to upstream's CLI (hook H1).
 //!
 //! Upstream `codex-rs/cli/src/main.rs` is included as this crate's root so its private
-//! `cli_main(argv, ..)` is callable with codex-local's own argv; `build.rs` sets
+//! `dispatch_cli(argv, ..)` is callable with codex-local's own argv; `build.rs` sets
 //! `cfg(codex_local)`, which disables upstream's stock `fn main`.
 
 include!("../../../cli/src/main.rs");
@@ -83,14 +83,19 @@ fn main() -> anyhow::Result<()> {
     codex_local_models::register();
     codex_local_models::codec::register(codex_local_cli::codec_mode(engine));
     codex_local_resume::register();
+    // Mirror upstream main(): arg0_dispatch strips the credential before helpers start.
+    let resume_token = std::env::var(codex_arg0::TERMINAL_RESUME_TOKEN_ENV).ok();
     let remote_control_disabled = codex_app_server::take_remote_control_disabled_env();
     arg0_dispatch_or_else(move |arg0_paths: Arg0DispatchPaths| async move {
-        Box::pin(cli_main(
+        let dispatch = dispatch_cli(
             inject_no_daemon(argv),
             arg0_paths,
             remote_control_disabled,
-        ))
-        .await?;
+            resume_token,
+        );
+        if let Some(tui) = Box::pin(dispatch).await? {
+            tui.await?;
+        }
         Ok(())
     })
 }

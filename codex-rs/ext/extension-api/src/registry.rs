@@ -5,6 +5,7 @@ use crate::ConfigContributor;
 use crate::ContextContributor;
 use crate::ExtensionEventSink;
 use crate::McpServerContributor;
+use crate::MessageLifecycleContributor;
 use crate::ModelRequestContributor;
 use crate::NoopExtensionEventSink;
 use crate::SkillInvocationContributor;
@@ -28,6 +29,7 @@ impl<C: Sync> Default for ExtensionRegistryBuilder<C> {
             registry: ExtensionRegistry {
                 event_sink: Arc::new(NoopExtensionEventSink),
                 turn_start_admission: None,
+                context_only_input_source: None,
                 thread_lifecycle_contributors: Vec::new(),
                 turn_lifecycle_contributors: Vec::new(),
                 config_contributors: Vec::new(),
@@ -40,6 +42,7 @@ impl<C: Sync> Default for ExtensionRegistryBuilder<C> {
                 tool_contributors: Vec::new(),
                 tool_lifecycle_contributors: Vec::new(),
                 model_request_contributors: Vec::new(),
+                message_observers: Vec::new(),
                 turn_item_contributors: Vec::new(),
             },
         }
@@ -67,6 +70,11 @@ impl<C: Sync> ExtensionRegistryBuilder<C> {
     /// Installs the host gate for turn-input submissions that start a new turn.
     pub fn turn_start_admission(&mut self, admission: Arc<dyn TurnStartAdmission>) {
         self.registry.turn_start_admission = Some(admission);
+    }
+
+    /// Identifies the untrusted source that supplies the prompt when a turn starts with context alone.
+    pub fn context_only_input_source(&mut self, key: &'static str) {
+        self.registry.context_only_input_source = Some(key);
     }
 
     /// Registers one approval-review contributor.
@@ -144,6 +152,11 @@ impl<C: Sync> ExtensionRegistryBuilder<C> {
         self.registry.turn_item_contributors.push(contributor);
     }
 
+    /// Registers a synchronous direct-message observer.
+    pub fn message_lifecycle_contributor(&mut self, hook: Arc<dyn MessageLifecycleContributor>) {
+        self.registry.message_observers.push(hook);
+    }
+
     /// Finishes construction and returns the immutable registry.
     pub fn build(self) -> ExtensionRegistry<C> {
         self.registry
@@ -154,6 +167,7 @@ impl<C: Sync> ExtensionRegistryBuilder<C> {
 pub struct ExtensionRegistry<C: Sync> {
     event_sink: Arc<dyn ExtensionEventSink>,
     turn_start_admission: Option<Arc<dyn TurnStartAdmission>>,
+    context_only_input_source: Option<&'static str>,
     thread_lifecycle_contributors: Vec<Arc<dyn ThreadLifecycleContributor<C>>>,
     turn_lifecycle_contributors: Vec<Arc<dyn TurnLifecycleContributor>>,
     config_contributors: Vec<Arc<dyn ConfigContributor<C>>>,
@@ -165,6 +179,7 @@ pub struct ExtensionRegistry<C: Sync> {
     tool_contributors: Vec<Arc<dyn ToolContributor>>,
     tool_lifecycle_contributors: Vec<Arc<dyn ToolLifecycleContributor>>,
     model_request_contributors: Vec<Arc<dyn ModelRequestContributor>>,
+    message_observers: Vec<Arc<dyn MessageLifecycleContributor>>,
     turn_item_contributors: Vec<Arc<dyn TurnItemContributor>>,
     approval_review_contributors: Vec<Arc<dyn ApprovalReviewContributor>>,
 }
@@ -176,6 +191,7 @@ impl<C: Sync> ExtensionRegistry<C> {
             registry: Self {
                 event_sink: self.event_sink.clone(),
                 turn_start_admission: self.turn_start_admission.clone(),
+                context_only_input_source: self.context_only_input_source,
                 thread_lifecycle_contributors: self.thread_lifecycle_contributors.clone(),
                 turn_lifecycle_contributors: self.turn_lifecycle_contributors.clone(),
                 config_contributors: self.config_contributors.clone(),
@@ -187,10 +203,15 @@ impl<C: Sync> ExtensionRegistry<C> {
                 tool_contributors: self.tool_contributors.clone(),
                 tool_lifecycle_contributors: self.tool_lifecycle_contributors.clone(),
                 model_request_contributors: self.model_request_contributors.clone(),
+                message_observers: self.message_observers.clone(),
                 turn_item_contributors: self.turn_item_contributors.clone(),
                 approval_review_contributors: self.approval_review_contributors.clone(),
             },
         }
+    }
+
+    pub fn context_only_input_source(&self) -> Option<&'static str> {
+        self.context_only_input_source
     }
 
     /// Acquires the host's turn-start permit, or an empty permit for ungated hosts.
@@ -200,6 +221,11 @@ impl<C: Sync> ExtensionRegistry<C> {
             Some(admission) => admission.admit_turn_start(),
             None => Some(Box::new(())),
         }
+    }
+
+    /// Subscribes to host admission reopening so pending work can retry its normal gate.
+    pub fn turn_start_admission_updates(&self) -> Option<tokio::sync::watch::Receiver<()>> {
+        self.turn_start_admission.as_ref()?.admission_updates()
     }
 
     /// Returns the host event sink retained by this registry.
@@ -274,6 +300,11 @@ impl<C: Sync> ExtensionRegistry<C> {
     /// Returns the registered native tool contributors.
     pub fn tool_contributors(&self) -> &[Arc<dyn ToolContributor>] {
         &self.tool_contributors
+    }
+
+    /// Returns direct-message observers in registration order.
+    pub fn message_lifecycle_contributors(&self) -> &[Arc<dyn MessageLifecycleContributor>] {
+        &self.message_observers
     }
 
     /// Returns response interceptor contributors in registration order.

@@ -1,4 +1,5 @@
 use super::*;
+use crate::bottom_pane::CommandPrefixHandling;
 use pretty_assertions::assert_eq;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -91,6 +92,15 @@ async fn slash_commands_without_side_flag_are_rejected_for_side_threads() {
     }
     assert!(rx.try_recv().is_err(), "expected no follow-up events");
     assert!(op_rx.try_recv().is_err(), "expected no review op");
+
+    chat.bottom_pane
+        .set_composer_text("/fork".into(), Vec::new(), Vec::new());
+    let images = vec!["https://example.com/image.png".to_string()];
+    chat.bottom_pane.set_remote_image_urls(images.clone());
+    chat.handle_key_event(KeyEvent::from(KeyCode::Esc));
+    chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
+    assert_eq!(chat.bottom_pane.composer_text(), "/fork");
+    assert_eq!(chat.bottom_pane.remote_image_urls(), images);
 }
 
 #[tokio::test]
@@ -186,18 +196,23 @@ async fn submit_user_message_as_plain_user_turn_does_not_run_shell_commands() {
 
     chat.submit_user_message_as_plain_user_turn("!echo hello".into());
 
-    match next_submit_op(&mut op_rx) {
-        Op::UserTurn { items, .. } => assert_eq!(
-            items,
-            vec![UserInput::Text {
-                text: "!echo hello".to_string(),
-                text_elements: Vec::new(),
-            }]
-        ),
-        other => {
-            panic!("expected Op::UserTurn for side-conversation shell-like input, got {other:?}")
-        }
-    }
+    let expected = vec![UserInput::Text {
+        text: "!echo hello".to_string(),
+        text_elements: Vec::new(),
+    }];
+    assert_matches!(op_rx.try_recv(), Ok(Op::UserTurn { items, .. }) if items == expected);
+    let client_id = chat
+        .input_queue
+        .pending_user_message_client_id
+        .clone()
+        .expect("pending side question");
+    chat.restore_rejected_user_message(&client_id, "Daybreak required".into());
+    let draft = chat.bottom_pane.composer_draft_snapshot();
+    assert_eq!(draft.text, "!echo hello");
+    assert_eq!(draft.command_prefix, Some(CommandPrefixHandling::NO_SHELL));
+
+    chat.handle_key_event(KeyCode::Enter.into());
+    assert_matches!(op_rx.try_recv(), Ok(Op::UserTurn { items, .. }) if items == expected);
 }
 
 #[tokio::test]
@@ -218,6 +233,7 @@ async fn side_aliases_without_args_start_empty_side_conversations() {
             Ok(AppEvent::StartSide {
                 parent_thread_id: emitted_parent_thread_id,
                 user_message: None,
+                mode: crate::app_event::SideStartMode::Reuse,
             }) if emitted_parent_thread_id == parent_thread_id
         );
         assert!(
@@ -249,6 +265,7 @@ async fn side_aliases_request_forked_questions_while_task_running() {
             Ok(AppEvent::StartSide {
                 parent_thread_id: emitted_parent_thread_id,
                 user_message: Some(user_message),
+                mode: crate::app_event::SideStartMode::New,
             }) if emitted_parent_thread_id == parent_thread_id
                 && user_message
                     == UserMessage {
@@ -318,7 +335,10 @@ async fn side_context_label_shows_parent_status_snapshot() {
     terminal
         .draw(|f| chat.render(f.area(), f.buffer_mut()))
         .expect("draw side conversation footer");
-    assert_chatwidget_snapshot!("side_context_label_shows_parent_status", terminal.backend());
+    assert_chatwidget_snapshot!(
+        "side_context_label_shows_parent_status",
+        normalized_backend_snapshot(terminal.backend())
+    );
 }
 
 #[tokio::test]
@@ -327,7 +347,8 @@ async fn side_context_label_shows_hidden_side_snapshot() {
     chat.show_welcome_banner = false;
     chat.local_settings.tui.status_line = Some(vec!["model-name".to_string()]);
     chat.refresh_status_line();
-    chat.set_side_conversation_context_label(Some("ctrl+/ for side".to_string()));
+    let label = "ctrl+/ for side";
+    chat.set_side_conversation_context_label(Some(label.to_string()));
 
     let width = 80;
     let height = chat.desired_height(width);
@@ -335,13 +356,22 @@ async fn side_context_label_shows_hidden_side_snapshot() {
     terminal
         .draw(|f| chat.render(f.area(), f.buffer_mut()))
         .expect("draw hidden side conversation footer");
-    let hint_start = width - "ctrl+/ for side".len() as u16 - 2;
+    let hint = terminal
+        .backend()
+        .buffer()
+        .content()
+        .windows(label.len())
+        .find(|cells| {
+            cells
+                .iter()
+                .map(ratatui::buffer::Cell::symbol)
+                .collect::<String>()
+                == label
+        })
+        .expect("side shortcut");
     let key_style = crate::key_hint::ctrl(KeyCode::Char('/')).spans()[0].style;
     let secondary_style = crate::style::secondary_text_style();
-    let styles = [hint_start, hint_start + 4, hint_start + 5, hint_start + 7].map(|x| {
-        let cell = &terminal.backend().buffer()[(x, height - 1)];
-        (cell.fg, cell.modifier)
-    });
+    let styles = [0, 4, 5, 7].map(|i| (hint[i].fg, hint[i].modifier));
     assert_eq!(
         styles,
         [key_style, key_style, key_style, secondary_style].map(|style| (

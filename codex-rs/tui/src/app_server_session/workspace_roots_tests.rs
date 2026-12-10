@@ -3,9 +3,64 @@
 use super::*;
 use crate::legacy_core::config::ConfigBuilder;
 use crate::legacy_core::config::ConfigOverrides;
+use codex_app_server_client::AppServerEvent;
 use codex_app_server_protocol::ServerNotification;
 use core_test_support::responses;
 use pretty_assertions::assert_eq;
+
+#[tokio::test]
+async fn thread_start_preserves_foreign_workspace_and_writable_roots() -> Result<()> {
+    use codex_protocol::permissions::FileSystemAccessMode;
+    use codex_protocol::permissions::FileSystemSandboxEntry;
+    let temp = tempfile::tempdir()?;
+    let config = ConfigBuilder::default()
+        .codex_home(temp.path().to_path_buf())
+        .build()
+        .await?;
+    let (cwd, workspace, writable) = if cfg!(windows) {
+        ("/repo", "/workspaces/shared", "/output")
+    } else {
+        (r"D:\repo", r"D:\workspaces\shared", r"E:\output")
+    };
+    let id = ThreadId::new();
+    let response = serde_json::from_value(serde_json::json!({
+        "thread": {
+            "id": id, "sessionId": id, "preview": "", "ephemeral": false,
+            "modelProvider": "openai", "createdAt": 0, "updatedAt": 0,
+            "status": { "type": "idle" }, "cwd": cwd, "cliVersion": "test",
+            "source": "cli", "turns": []
+        },
+        "cwd": cwd, "model": "model", "modelProvider": "openai",
+        "approvalPolicy": "on-request", "approvalsReviewer": "user",
+        "runtimeWorkspaceRoots": [workspace],
+        "sandbox": { "type": "workspaceWrite", "writableRoots": [writable] }
+    }))?;
+    let path_uri = |text: &str| PathUri::try_from(LegacyAppPathString::from_string(text));
+    let started = started_thread_from_start_response(
+        response,
+        &crate::test_support::client_settings(&config),
+        &config,
+        ThreadParamsMode::Remote,
+        path_uri(cwd)?,
+    )
+    .await?;
+    assert_eq!(started.session.cwd, path_uri(cwd)?);
+    assert_eq!(
+        started.session.runtime_workspace_roots,
+        vec![path_uri(workspace)?]
+    );
+    let (mut chat, _sender, _events, _commands) =
+        crate::chatwidget::tests::helpers::make_chatwidget_manual_with_sender().await;
+    chat.handle_thread_session(started.session);
+    let policy = chat.config_ref().permissions.file_system_sandbox_policy();
+    for root in [workspace, writable] {
+        assert!(policy.entries.contains(&FileSystemSandboxEntry::new(
+            path_uri(root)?.into(),
+            FileSystemAccessMode::Write,
+        )));
+    }
+    Ok(())
+}
 
 #[test]
 fn remote_workspace_roots_survive_start_turn_resume_and_fork() -> Result<()> {
@@ -71,8 +126,10 @@ stream_max_retries = 0
                     })
                     .build()
                     .await?;
-                let local_settings = LocalSettings::from(&client_config);
+                let local_settings = crate::test_support::client_settings(&client_config);
                 let expected_roots = vec![remote_cwd.clone(), extra_root.clone()];
+                let expected_uris: Vec<PathUri> =
+                    expected_roots.iter().map(PathUri::from_abs_path).collect();
                 let mut app_server =
                     crate::start_embedded_app_server_for_picker(&server_config).await?;
                 // Exercise remote request semantics with a real server and separate client config.
@@ -80,8 +137,8 @@ stream_max_retries = 0
                 app_server.remote_cwd_override = Some(remote_cwd.to_path_buf());
                 let started = app_server.start_thread(&client_config).await?;
                 let thread_id = started.session.thread_id;
-                assert_eq!(started.session.cwd, remote_cwd);
-                assert_eq!(started.session.runtime_workspace_roots, expected_roots);
+                assert_eq!(started.session.cwd, remote_cwd.clone().into());
+                assert_eq!(started.session.runtime_workspace_roots, expected_uris);
 
                 let (mut chat, _sender, _events, _commands) =
                     crate::chatwidget::tests::helpers::make_chatwidget_manual_with_sender().await;
@@ -91,6 +148,7 @@ stream_max_retries = 0
                 app_server
                     .turn_start(
                         thread_id,
+                        "user",
                         "user-message".to_string(),
                         vec![UserInput::Text {
                             text: "hello".to_string(),
@@ -100,7 +158,6 @@ stream_max_retries = 0
                         /*approval_policy*/ None,
                         /*approvals_reviewer*/ None,
                         TurnPermissionsOverride::Preserve,
-                        config.permissions.user_visible_workspace_roots(),
                         "gpt-5.2".to_string(),
                         /*effort*/ None,
                         /*summary*/ None,
@@ -108,11 +165,12 @@ stream_max_retries = 0
                         /*collaboration_mode*/ None,
                         /*output_schema*/ None,
                         /*cyber_access_program*/ None,
+                        /*cloud_selection*/ None,
                     )
                     .await?;
                 tokio::time::timeout(std::time::Duration::from_secs(/*secs*/ 30), async {
                     while let Some(event) = app_server.next_event().await {
-                        if let AppServerEvent::ServerNotification(notification) = event
+                        if let AppServerEvent::ServerNotification(notification) = event.event
                             && let ServerNotification::TurnCompleted(completed) = *notification
                         {
                             assert_eq!(
@@ -135,11 +193,11 @@ stream_max_retries = 0
                         ResumeModelSettings::RestoreFromThread,
                     )
                     .await?;
-                assert_eq!(resumed.session.runtime_workspace_roots, expected_roots);
+                assert_eq!(resumed.session.runtime_workspace_roots, expected_uris);
                 let forked = app_server
                     .fork_thread(&local_settings, client_config.clone(), thread_id)
                     .await?;
-                assert_eq!(forked.session.runtime_workspace_roots, expected_roots);
+                assert_eq!(forked.session.runtime_workspace_roots, expected_uris);
 
                 // Existing tasks may retain roots that are no longer in the server defaults.
                 let config_path = server_home.path().join("config.toml");
@@ -148,11 +206,14 @@ stream_max_retries = 0
                     "writable_roots = []",
                 );
                 std::fs::write(config_path, updated_config)?;
-                let session_config = chat.config_ref().clone();
+                let mut session_config = chat.config_ref().clone();
+                // A foreign session has no host-local workspace roots.
+                session_config.workspace_roots.clear();
                 let forked = app_server
                     .fork_thread_at(
                         &local_settings,
                         session_config.clone(),
+                        Some(chat.session_workspace_roots()),
                         thread_id,
                         /*last_turn_id*/ None,
                         /*before_turn_id*/ None,
@@ -160,22 +221,55 @@ stream_max_retries = 0
                         /*selected_profile*/ None,
                     )
                     .await?;
-                assert_eq!(forked.session.runtime_workspace_roots, expected_roots);
+                assert_eq!(forked.session.runtime_workspace_roots, expected_uris);
                 let side = app_server
                     .fork_side_thread(
                         &local_settings,
                         session_config,
+                        Some(chat.session_workspace_roots()),
                         thread_id,
                         /*selected_profile*/ None,
+                        crate::app_server_session::SideChatStorage::Temporary,
                     )
                     .await?;
-                assert_eq!(side.session.runtime_workspace_roots, expected_roots);
+                assert_eq!(side.session.runtime_workspace_roots, expected_uris);
 
                 app_server.remote_cwd_override = None;
                 let started = app_server.start_thread(&client_config).await?;
                 let default_cwd = AbsolutePathBuf::current_dir()?;
-                assert_eq!(started.session.cwd, default_cwd);
-                assert_eq!(started.session.runtime_workspace_roots, vec![default_cwd]);
+                assert_eq!(started.session.cwd, default_cwd.clone().into());
+                assert_eq!(
+                    started.session.runtime_workspace_roots,
+                    vec![default_cwd.into()]
+                );
+                // A local New with an explicit server profile carries only --add-dir.
+                app_server.thread_params_mode = ThreadParamsMode::Embedded;
+                let mut choices = StartupLaunchChoices::default();
+                let added = client_config.cwd.join(if cfg!(unix) { "shared\tfiles" } else { "shared files" });
+                std::fs::create_dir(added.as_path())?;
+                choices.additional_dirs = vec![added.to_path_buf()];
+                let selected = app_server.start_thread_with_environment(
+                    crate::session_start::SessionStartConfig {
+                        local_settings: &local_settings,
+                        config: &server_config,
+                    },
+                    crate::app_server_session::ThreadStartChoices::Launch(&choices),
+                    /*session_start_source*/ None,
+                    /*remote_cwd_override*/ None,
+                    Some(&PermissionProfileSelection {
+                        profile_id: ":read-only".into(),
+                        approval_policy: None,
+                        approvals_reviewer: None,
+                        display_label: "Read Only".into(),
+                    }),
+                    CloudThreadStart::Project(None),
+                ).await?;
+                assert_eq!(selected.session.permission_profile, PermissionProfile::read_only());
+                assert_eq!(selected.session.runtime_workspace_roots,
+                    vec![server_config.cwd.clone().into(), added.into()]);
+                let missing = confirm_added_directories(&selected.session, &[extra_root.to_path_buf()])
+                    .unwrap_err().to_string().replace(&extra_root.display().to_string(), "<DIR>");
+                insta::assert_snapshot!(missing, @"The app server did not confirm --add-dir <DIR>.");
                 app_server.shutdown().await?;
                 Ok(())
             })
@@ -195,15 +289,23 @@ async fn embedded_lifecycle_requests_preserve_explicit_workspace_roots() -> Resu
         })
         .build()
         .await?;
-    let expected = Some(config.workspace_roots.clone());
+    let expected = Some(LegacyAppPathString::from_abs_paths(&config.workspace_roots));
     let thread_id = ThreadId::new();
     let start = thread_start_params_from_config(
+        crate::app_server_session::LaunchOverrides::for_session(
+            &config,
+            ThreadParamsMode::Embedded,
+        ),
         &config,
         ThreadParamsMode::Embedded,
         /*remote_cwd_override*/ None,
         /*session_start_source*/ None,
     );
     let resume = thread_resume_params_from_config(
+        crate::app_server_session::LaunchOverrides::for_session(
+            &config,
+            ThreadParamsMode::Embedded,
+        ),
         config.clone(),
         thread_id,
         ThreadParamsMode::Embedded,
@@ -212,6 +314,10 @@ async fn embedded_lifecycle_requests_preserve_explicit_workspace_roots() -> Resu
         crate::resume_permissions::ResumePermissions::CURRENT_CONFIG,
     );
     let fork = thread_fork_params_from_config(
+        crate::app_server_session::LaunchOverrides::for_session(
+            &config,
+            ThreadParamsMode::Embedded,
+        ),
         config,
         thread_id,
         ThreadParamsMode::Embedded,

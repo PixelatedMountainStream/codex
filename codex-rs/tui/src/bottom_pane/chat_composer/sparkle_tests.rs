@@ -295,7 +295,7 @@ fn shortcut_help_preserves_an_unused_sparkle_but_literal_question_marks_do_not()
                     if scenario == "close" {
                         super::super::FooterMode::ComposerEmpty
                     } else {
-                        super::super::FooterMode::ShortcutOverlay
+                        super::super::FooterMode::ShortcutOverlay(Default::default())
                     },
                     String::new(),
                     SparkleDraft::Untouched
@@ -577,7 +577,7 @@ fn an_attachment_ends_the_sparkle_even_after_the_composer_is_cleared() {
         let mut pane = pane();
         pane.mark_fresh_task_for_sparkle("astra", &enabled());
         assert!(!dots(&draw(&pane.composer, /*width*/ 80, now).0).is_empty());
-        pane.attach_image(crate::test_support::test_path_buf("/tmp/image.png"));
+        pane.attach_images([crate::test_support::test_path_buf("/tmp/image.png")]);
         assert!(!pane.composer.is_empty());
         assert!(dots(&draw(&pane.composer, /*width*/ 80, now).0).is_empty());
         pane.on_ctrl_c();
@@ -831,7 +831,7 @@ fn arbitrary_commands_preserve_a_never_used_fresh_opportunity() {
             pane.select_sparkle_model("gpt-6-astra", &enabled());
             assert!(!dots(&draw(&pane.composer, /*width*/ 80, now).0).is_empty());
         }
-        for input in ["hello", "/model extra", "/other", "漢", "/tmp/file"] {
+        for input in ["hello", "/status extra", "/other", "漢", "/tmp/file"] {
             let mut pane = pane();
             pane.mark_fresh_task_for_sparkle("gpt-5.5", &enabled());
             type_text(&mut pane, input);

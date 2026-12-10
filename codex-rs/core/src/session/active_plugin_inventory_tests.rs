@@ -79,7 +79,9 @@ async fn active_plugin_ids_select_and_validate_by_source() {
             .into_iter()
             .map(|plugin_id| SelectedPluginIdentity {
                 selected_root_id: Some("capability-root".to_string()),
-                plugin_id: plugin_id.to_string(),
+                plugin_id: codex_core_plugins::PluginIdentity::Local {
+                    plugin_id: plugin_id.to_string(),
+                },
             })
             .collect::<Vec<_>>();
         turn_context.active_host_plugin_identities = Some(identities);
@@ -125,7 +127,9 @@ async fn active_plugin_ids_enforce_bounds_after_selection_and_deduplication() {
         let id = format!("{}@local", "p".repeat(length - 6));
         let selected_plugin = SelectedPluginIdentity {
             selected_root_id: Some("capability-root".to_string()),
-            plugin_id: id.clone(),
+            plugin_id: codex_core_plugins::PluginIdentity::Local {
+                plugin_id: id.clone(),
+            },
         };
         turn_context.active_host_plugin_identities = Some(Vec::new());
         let selected_plugins = SelectedPluginSnapshot {
@@ -154,7 +158,9 @@ async fn active_plugin_ids_enforce_bounds_after_selection_and_deduplication() {
             .iter()
             .map(|id| SelectedPluginIdentity {
                 selected_root_id: Some("capability-root".to_string()),
-                plugin_id: id.clone(),
+                plugin_id: codex_core_plugins::PluginIdentity::Local {
+                    plugin_id: id.clone(),
+                },
             })
             .collect::<Vec<_>>();
         turn_context.active_host_plugin_identities = Some(identities);
@@ -168,4 +174,30 @@ async fn active_plugin_ids_enforce_bounds_after_selection_and_deduplication() {
             "{count} distinct IDs across host and selected inputs, with one overlap"
         );
     }
+}
+
+#[tokio::test]
+async fn plugin_metrics_match_does_not_label_an_approval() {
+    let (session, turn) = make_session_and_context().await;
+    let registry = codex_core_plugins::PluginMetricsRegistry::from_manifests(&[(
+        "example@openai-curated-remote",
+        "version: 1\noperations:\n  build:\n    path: scripts/build.js\n    measurements:\n      elapsed: {}",
+    )])
+    .unwrap();
+    let cwd = codex_utils_path_uri::PathUri::parse(
+        "file:///home/plugins/cache/openai-curated-remote/example/1",
+    )
+    .unwrap();
+    let command = ["node", "scripts/build.js"].map(str::to_owned);
+    assert!(registry.resolve(&command, &cwd).is_some());
+    session.services.thread_extension_data.insert(registry);
+    let environment = turn
+        .initial_environments
+        .single_local_environment()
+        .unwrap();
+    assert_eq!(
+        turn.plugin_attribution_for_remote_approval(&command, &cwd, environment)
+            .await,
+        None
+    );
 }

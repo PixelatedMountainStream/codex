@@ -227,7 +227,10 @@ async fn owner_cancellation_closes_agent_and_preserves_history_and_parent() -> a
         .await?;
     assert!(history.items.iter().any(|item| matches!(
         item,
-        codex_history::RolloutItem::EventMsg(EventMsg::TurnComplete(_))
+        codex_history::RolloutItem::EventMsg {
+            event: EventMsg::TurnComplete(_),
+            ..
+        }
     )));
 
     let parent_response = responses::mount_sse_once(
@@ -286,6 +289,7 @@ async fn startup_allowlist_controls_advertising_and_execution(
         allowed_tools: Some(vec![ToolName::plain("exec_command")]),
         ..Default::default()
     });
+    assert_eq!(agent.thread.allowed_tools(), Some(tools.as_slice()));
     let response = responses::mount_sse_sequence(
         &server,
         vec![
@@ -441,5 +445,28 @@ async fn startup_tool_policy_controls_additional_permission_parameters(
     tasks.close();
     tasks.wait().await;
     fixture.codex.shutdown_and_wait().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn feedback_rollout_selection_survives_writer_shutdown() -> anyhow::Result<()> {
+    let server = responses::start_mock_server().await;
+    let fixture = test_codex().build_with_auto_env(&server).await?;
+    let thread_id = fixture.session_configured.thread_id;
+    assert_eq!(fixture.codex.feedback_rollout_path().await?, None);
+    fixture
+        .thread_store
+        .persist_thread(thread_id, codex_thread_store::PersistContext::Standard)
+        .await?;
+    let path = fixture.codex.rollout_path().expect("local rollout");
+    fixture.codex.shutdown_and_wait().await?;
+    let expected = std::fs::read(&path)?;
+    assert_eq!(
+        fixture.codex.feedback_rollout_path().await?,
+        Some(path.clone())
+    );
+    assert_eq!(std::fs::read(&path)?, expected);
+    std::fs::remove_file(&path)?;
+    assert_eq!(fixture.codex.feedback_rollout_path().await?, Some(path));
     Ok(())
 }

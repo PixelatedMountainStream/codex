@@ -713,7 +713,7 @@ async fn submit_turn_preserving_active_permission_profile(
             .with_thread_settings(ThreadSettingsOverrides {
                 environments: Some(local_requests(test.config.cwd.clone())),
                 approval_policy: Some(approval_policy),
-                approvals_reviewer: Some(ApprovalsReviewer::User),
+                approvals_reviewer: Some(test.config.approvals_reviewer),
                 collaboration_mode: Some(CollaborationMode {
                     mode: ModeKind::Default,
                     settings: Settings {
@@ -1980,9 +1980,23 @@ async fn run_scenario(scenario: &ScenarioSpec) -> Result<()> {
                 id: thread_store_id,
             };
             config.permissions.approval_policy = Constrained::allow_any(approval_policy);
+            config.workspace_roots_explicit = false;
+            let permission_profile = PermissionProfile::from_legacy_sandbox_policy_for_cwd(
+                &sandbox_policy,
+                config.cwd.as_path(),
+            );
             config
-                .set_legacy_sandbox_policy(sandbox_policy.clone())
-                .expect("set sandbox policy");
+                .permissions
+                .can_set_permission_profile(&permission_profile)
+                .expect("set permission profile");
+            config
+                .permissions
+                .set_workspace_roots(vec![config.cwd.clone()]);
+            config
+                .permissions
+                .set_permission_profile(permission_profile)
+                .expect("set permission profile");
+            config.workspace_roots = config.permissions.workspace_roots().to_vec();
             for feature in features {
                 config
                     .features
@@ -2156,9 +2170,23 @@ async fn approving_apply_patch_for_session_skips_future_prompts_for_same_file() 
         .with_model("gpt-5.5")
         .with_config(move |config| {
             config.permissions.approval_policy = Constrained::allow_any(approval_policy);
+            config.workspace_roots_explicit = false;
+            let permission_profile = PermissionProfile::from_legacy_sandbox_policy_for_cwd(
+                &sandbox_policy_for_config,
+                config.cwd.as_path(),
+            );
             config
-                .set_legacy_sandbox_policy(sandbox_policy_for_config)
-                .expect("set sandbox policy");
+                .permissions
+                .can_set_permission_profile(&permission_profile)
+                .expect("set permission profile");
+            config
+                .permissions
+                .set_workspace_roots(vec![config.cwd.clone()]);
+            config
+                .permissions
+                .set_permission_profile(permission_profile)
+                .expect("set permission profile");
+            config.workspace_roots = config.permissions.workspace_roots().to_vec();
             config.approvals_reviewer = ApprovalsReviewer::User;
         });
     let test = builder.build(&server).await?;
@@ -2258,38 +2286,39 @@ async fn approving_apply_patch_for_session_skips_future_prompts_for_same_file() 
     Ok(())
 }
 
-#[tokio::test(flavor = "current_thread")]
 #[cfg(unix)]
-async fn approving_execpolicy_amendment_does_not_reinject_permissions_instructions() -> Result<()> {
-    assert_execpolicy_amendment_context(PermissionsInstructionsExpectation::Included).await
-}
-
+#[test_case(true, None; "absent_heading_preserves_original_notice")]
+#[test_case(true, Some("Permission rule remembered"); "catalog_notice_with_full_permissions")]
+#[test_case(false, Some("Permission rule remembered"); "catalog_notice_with_permissions_omitted")]
+#[test_case(false, None; "bundled_notice_with_permissions_omitted")]
 #[tokio::test(flavor = "current_thread")]
-#[cfg(unix)]
-async fn approving_execpolicy_amendment_is_reported_when_permissions_are_disabled() -> Result<()> {
-    assert_execpolicy_amendment_context(PermissionsInstructionsExpectation::Omitted).await
-}
-
-#[derive(Clone, Copy)]
-enum PermissionsInstructionsExpectation {
-    Included,
-    Omitted,
-}
-
-async fn assert_execpolicy_amendment_context(
-    expectation: PermissionsInstructionsExpectation,
+async fn approving_execpolicy_amendment_emits_one_saved_prefix_notice(
+    include_permissions_instructions: bool,
+    catalog_heading: Option<&'static str>,
 ) -> Result<()> {
-    let (include_permissions_instructions, expected_permissions_block_count) = match expectation {
-        PermissionsInstructionsExpectation::Included => (true, 1),
-        PermissionsInstructionsExpectation::Omitted => (false, 0),
-    };
+    use codex_protocol::openai_models::ApprovalMessages;
+    use codex_protocol::openai_models::ModelMessages;
+    use codex_protocol::openai_models::PermissionMessages;
+
+    let full_approval_override = catalog_heading.is_some();
     let server = start_mock_server().await;
     let approval_policy = AskForApproval::OnRequest;
     let sandbox_policy = SandboxPolicy::new_read_only_policy();
     let sandbox_policy_for_config = sandbox_policy.clone();
     let mut builder = test_codex()
-        .with_model_info_override("gpt-5.4", |model_info| {
-            model_info.model_messages = None;
+        .with_model_info_override("gpt-5.4", move |model_info| {
+            model_info.use_responses_lite = true;
+            model_info.model_messages = Some(ModelMessages {
+                permissions: Some(PermissionMessages {
+                    approved_command_prefix_saved: catalog_heading.map(Into::into),
+                    ..Default::default()
+                }),
+                approvals: full_approval_override.then(|| ApprovalMessages {
+                    on_request: Some("Full catalog approval message".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
         })
         .with_config(move |config| {
             config.include_permissions_instructions = include_permissions_instructions;
@@ -2298,9 +2327,23 @@ async fn assert_execpolicy_amendment_context(
                 .features
                 .disable(Feature::DeferredExecutor)
                 .expect("test config should allow feature update");
+            config.workspace_roots_explicit = false;
+            let permission_profile = PermissionProfile::from_legacy_sandbox_policy_for_cwd(
+                &sandbox_policy_for_config,
+                config.cwd.as_path(),
+            );
             config
-                .set_legacy_sandbox_policy(sandbox_policy_for_config)
-                .expect("set sandbox policy");
+                .permissions
+                .can_set_permission_profile(&permission_profile)
+                .expect("set permission profile");
+            config
+                .permissions
+                .set_workspace_roots(vec![config.cwd.clone()]);
+            config
+                .permissions
+                .set_permission_profile(permission_profile)
+                .expect("set permission profile");
+            config.workspace_roots = config.permissions.workspace_roots().to_vec();
         });
     let test = builder.build(&server).await?;
 
@@ -2358,23 +2401,44 @@ async fn assert_execpolicy_amendment_context(
         .await?;
     wait_for_completion(&test).await;
 
-    let developer_messages = follow_up.single_request().message_input_texts("developer");
-    let permissions_block_count = developer_messages
+    let request = follow_up.single_request();
+    let developer_messages = request.message_input_texts("developer");
+    let permissions = developer_messages
         .iter()
-        .map(|message| message.matches("<permissions instructions>").count())
-        .sum::<usize>();
+        .filter(|text| text.contains("<permissions instructions>"))
+        .collect::<Vec<_>>();
     assert_eq!(
-        permissions_block_count, expected_permissions_block_count,
-        "saving an execpolicy amendment must respect the full permissions rendering mode: \
-         {developer_messages:#?}"
+        permissions.len(),
+        usize::from(include_permissions_instructions)
     );
-    assert!(
-        developer_messages
-            .iter()
-            .any(|message| message.contains("Approved command prefix saved:")
-                && message.contains(r#"["touch", "permissions-prefix.txt"]"#)),
-        "expected developer message documenting saved rule, got: {developer_messages:?}"
-    );
+    if include_permissions_instructions && full_approval_override {
+        assert!(permissions[0].contains("Full catalog approval message"));
+    }
+    let expected_heading = match catalog_heading {
+        Some(_) => "Approved command prefix saved:\nPermission rule remembered",
+        None => "Approved command prefix saved:",
+    };
+    let expected_text = format!("{expected_heading}\n- [\"touch\", \"permissions-prefix.txt\"]");
+    let mut notices = Vec::new();
+    for item in request.inputs_of_type("message") {
+        let annotations = &item["internal_chat_message_metadata_passthrough"];
+        let Some(kinds) = annotations["content_item_kinds"].as_array() else {
+            continue;
+        };
+        for (index, kind) in kinds.iter().enumerate() {
+            if kind != "permissions.approved_command_prefix_saved" {
+                continue;
+            }
+            assert_eq!(item["role"], "developer");
+            assert_eq!(
+                annotations["content_item_metadata"][index],
+                json!({"provenance": {"type": "harness", "hook": false}}),
+            );
+            notices.push(item["content"][index]["text"].clone());
+        }
+    }
+    assert_eq!(notices, vec![json!(expected_text)]);
+    assert!(test.cwd.path().join("permissions-prefix.txt").is_file());
 
     Ok(())
 }
@@ -2388,9 +2452,23 @@ async fn approving_execpolicy_amendment_persists_policy_and_skips_future_prompts
     let sandbox_policy_for_config = sandbox_policy.clone();
     let mut builder = test_codex().with_config(move |config| {
         config.permissions.approval_policy = Constrained::allow_any(approval_policy);
+        config.workspace_roots_explicit = false;
+        let permission_profile = PermissionProfile::from_legacy_sandbox_policy_for_cwd(
+            &sandbox_policy_for_config,
+            config.cwd.as_path(),
+        );
         config
-            .set_legacy_sandbox_policy(sandbox_policy_for_config)
-            .expect("set sandbox policy");
+            .permissions
+            .can_set_permission_profile(&permission_profile)
+            .expect("set permission profile");
+        config
+            .permissions
+            .set_workspace_roots(vec![config.cwd.clone()]);
+        config
+            .permissions
+            .set_permission_profile(permission_profile)
+            .expect("set permission profile");
+        config.workspace_roots = config.permissions.workspace_roots().to_vec();
     });
     let test = builder.build(&server).await?;
     let allow_prefix_path = test.cwd.path().join("allow-prefix.txt");
@@ -2561,9 +2639,23 @@ async fn spawned_subagent_execpolicy_amendment_propagates_to_parent_session() ->
     let sandbox_policy_for_config = sandbox_policy.clone();
     let mut builder = test_codex().with_config(move |config| {
         config.permissions.approval_policy = Constrained::allow_any(approval_policy);
+        config.workspace_roots_explicit = false;
+        let permission_profile = PermissionProfile::from_legacy_sandbox_policy_for_cwd(
+            &sandbox_policy_for_config,
+            config.cwd.as_path(),
+        );
         config
-            .set_legacy_sandbox_policy(sandbox_policy_for_config)
-            .expect("set sandbox policy");
+            .permissions
+            .can_set_permission_profile(&permission_profile)
+            .expect("set permission profile");
+        config
+            .permissions
+            .set_workspace_roots(vec![config.cwd.clone()]);
+        config
+            .permissions
+            .set_permission_profile(permission_profile)
+            .expect("set permission profile");
+        config.workspace_roots = config.permissions.workspace_roots().to_vec();
         config
             .features
             .enable(Feature::Collab)
@@ -2881,6 +2973,7 @@ ZDOTDIR = "{}"
             EnvironmentVariablePattern::new_case_insensitive("EXCLUDED_SETTING"),
         );
         if request_extra_permissions {
+            config.approvals_reviewer = ApprovalsReviewer::User;
             config
                 .features
                 .enable(Feature::ExecPermissionApprovals)
@@ -3117,6 +3210,8 @@ ZDOTDIR = "{}"
 #[test_case("escalated")]
 #[test_case("disabled")]
 #[test_case("failed")]
+#[test_case("managed_disabled")]
+#[test_case("managed_failed")]
 #[test_case("heredoc")]
 #[test_case("enabled")]
 #[test_case("flat_feature")]
@@ -3133,6 +3228,10 @@ ZDOTDIR = "{}"
 async fn brokered_shell_snapshot_fallback(mode: &'static str) -> Result<()> {
     skip_if_no_network!(Ok(()));
 
+    let snapshot_disabled = matches!(mode, "disabled" | "managed_disabled");
+    let snapshot_failed = matches!(mode, "failed" | "managed_failed");
+    let snapshot_unavailable = snapshot_disabled || snapshot_failed;
+
     const REAL_GITHUB_TOKEN: &str =
         "ghp_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
     const REAL_CUSTOM_TOKEN: &str = "custom_abcdefghijklmnopqrstuvwx";
@@ -3144,6 +3243,7 @@ async fn brokered_shell_snapshot_fallback(mode: &'static str) -> Result<()> {
     let startup_path = startup_dir.path().join("startup.sh");
     let observed_path = startup_dir.path().join("startup-credentials");
     let observed_path_arg = shlex::try_join([observed_path.to_string_lossy().as_ref()])?;
+    let outside_path = startup_dir.path().join("outside-write");
     fs::write(
         &startup_path,
         if mode == "escalated" {
@@ -3163,6 +3263,7 @@ async fn brokered_shell_snapshot_fallback(mode: &'static str) -> Result<()> {
     )?;
 
     let features = match mode {
+        "managed_disabled" | "managed_failed" => "",
         "flat_feature"
         | "flat_profile_transition"
         | "flat_disabled_proxy"
@@ -3181,6 +3282,20 @@ async fn brokered_shell_snapshot_fallback(mode: &'static str) -> Result<()> {
     };
     let network_enabled = !matches!(mode, "flat_no_proxy" | "flat_policy_without_proxy");
     let cloud_config_bundle = match mode {
+        "disabled" | "failed" | "managed_disabled" | "managed_failed" => {
+            let feature_requirements = if mode.starts_with("managed_") {
+                format!(
+                    "[features]\ncredential_masking = true\nshell_snapshot = {}\n",
+                    !snapshot_disabled,
+                )
+            } else {
+                String::new()
+            };
+            CloudConfigBundleFixture::loader_with_enterprise_requirement(format!(
+                "{feature_requirements}\n[experimental_network]\nenabled = true\nallow_local_binding = true\n\
+                 [experimental_network.domains]\n\"credential-masking-denied.invalid\" = \"deny\"\n"
+            ))
+        }
         "flat_no_proxy" | "flat_profile_transition" => {
             CloudConfigBundleFixture::loader_with_enterprise_requirement("")
         }
@@ -3214,7 +3329,7 @@ GH_TOKEN = "{REAL_GITHUB_TOKEN}"
             startup_path.display()
         ),
     )?;
-    if mode == "failed" {
+    if snapshot_failed {
         fs::write(home.path().join("shell_snapshots"), "not a directory")?;
     }
     if mode == "escalated" {
@@ -3244,7 +3359,7 @@ GH_TOKEN = "{REAL_GITHUB_TOKEN}"
                     .enable(Feature::ShellSnapshotV2)
                     .expect("test config should allow executor-owned shell snapshots");
             }
-            if mode == "disabled" {
+            if snapshot_disabled {
                 config.features.disable(Feature::ShellSnapshot)
             } else {
                 config.features.enable(Feature::ShellSnapshot)
@@ -3328,7 +3443,14 @@ GH_TOKEN = "{REAL_GITHUB_TOKEN}"
     }
 
     let call_id = "escalated-brokered-shell-startup";
-    let command = if mode == "heredoc" {
+    let command = if snapshot_unavailable {
+        let outside_path_arg = shlex::try_join([outside_path.to_string_lossy().as_ref()])?;
+        format!(
+            "corp_login && printf '%s\\n' \"${{CODEX_NETWORK_PROXY_CREDENTIAL_BROKER_ACTIVE-}}\" && \
+             test -n \"$HTTP_PROXY\" && printf 'proxy-active\\n' && \
+             if (printf escaped > {outside_path_arg}) 2>/dev/null; then exit 1; else printf 'sandbox-denied\\n'; fi"
+        )
+    } else if mode == "heredoc" {
         let snapshot_dir = test.home.path().join("shell_snapshots");
         let snapshot_dir = shlex::try_join([snapshot_dir.to_string_lossy().as_ref()])?;
         format!(
@@ -3351,21 +3473,32 @@ GH_TOKEN = "{REAL_GITHUB_TOKEN}"
             SandboxPermissions::UseDefault
         },
     )?;
-    let responses = mount_sse_sequence(
-        &server,
-        vec![
-            sse(vec![
-                ev_response_created("resp-escalated-broker-startup-1"),
-                event,
-                ev_completed("resp-escalated-broker-startup-1"),
-            ]),
-            sse(vec![
-                ev_assistant_message("msg-escalated-broker-startup", "done"),
-                ev_completed("resp-escalated-broker-startup-2"),
-            ]),
-        ],
-    )
-    .await;
+    let mut response_events = vec![
+        sse(vec![
+            ev_response_created("resp-escalated-broker-startup-1"),
+            event,
+            ev_completed("resp-escalated-broker-startup-1"),
+        ]),
+        sse(vec![
+            ev_assistant_message("msg-escalated-broker-startup", "done"),
+            ev_completed("resp-escalated-broker-startup-2"),
+        ]),
+    ];
+    if snapshot_unavailable {
+        response_events.insert(1, sse(vec![
+            ev_response_created("resp-brokered-network-denial"),
+            shell_event(
+                "brokered-network-denial",
+                "python3 -c \"import os, urllib.request; \
+                 urllib.request.build_opener(urllib.request.ProxyHandler({'http': os.environ['HTTP_PROXY']}))\
+                 .open('http://credential-masking-denied.invalid', timeout=2)\"",
+                /*timeout_ms*/ 5_000,
+                SandboxPermissions::UseDefault,
+            )?,
+            ev_completed("resp-brokered-network-denial"),
+        ]));
+    }
+    let responses = mount_sse_sequence(&server, response_events).await;
 
     submit_turn_preserving_active_permission_profile(
         &test,
@@ -3373,16 +3506,40 @@ GH_TOKEN = "{REAL_GITHUB_TOKEN}"
         approval_policy,
     )
     .await?;
+    if snapshot_unavailable {
+        let warning = wait_for_event(&test.codex, |event| {
+            matches!(event, EventMsg::Warning(_) | EventMsg::TurnComplete(_))
+        })
+        .await;
+        let EventMsg::Warning(warning) = warning else {
+            panic!("expected credential masking fallback warning, got {warning:?}");
+        };
+        insta::allow_duplicates! {
+            insta::assert_snapshot!(warning.message, @r"Credential masking is unavailable because a protected shell snapshot could not be created. This command will run with unmasked credentials.");
+        }
+    }
     wait_for_completion_without_approval(&test).await;
 
     let output = responses.requests()[1].function_call_output(call_id);
-    if matches!(mode, "disabled" | "failed") {
-        let output = output.to_string();
-        assert!(
-            output.contains("credential brokerage could not create a protected shell snapshot")
+    if snapshot_unavailable {
+        assert!(test.session_configured.network_proxy.is_some());
+        assert_eq!(
+            parse_result(&output),
+            CommandResult {
+                exit_code: Some(0),
+                stdout: format!("west\n{REAL_GITHUB_TOKEN}\n\nproxy-active\nsandbox-denied\n"),
+            },
         );
-        assert!(!output.contains(REAL_GITHUB_TOKEN));
-        if mode == "failed" {
+        assert!(
+            !outside_path.exists(),
+            "fallback bypassed the filesystem sandbox"
+        );
+        let denied_output = responses.requests()[2]
+            .function_call_output_text("brokered-network-denial")
+            .context("expected managed network denial")?;
+        assert!(denied_output.contains("credential-masking-denied.invalid"));
+        assert!(denied_output.contains("domain is explicitly denied by policy"));
+        if snapshot_failed {
             fs::remove_file(test.home.path().join("shell_snapshots"))?;
             let mut first_snapshot_paths = None;
             for call_id in ["brokered-startup-retry", "brokered-startup-reuse"] {
@@ -3713,15 +3870,21 @@ touch {outside_path:?}
 }
 
 #[cfg(unix)]
-#[test_case(Some(ReviewDecision::Approved); "approved")]
-#[test_case(Some(ReviewDecision::denied("rejected by user")); "denied")]
-#[test_case(None; "allow_rule_skips_approval_without_widening")]
+#[test_case(ApprovalsReviewer::User, Some(ReviewDecision::Approved); "approved")]
+#[test_case(ApprovalsReviewer::User, Some(ReviewDecision::denied("rejected by user")); "denied")]
+#[test_case(ApprovalsReviewer::User, None; "allow_rule_skips_approval_without_widening")]
+#[test_case(ApprovalsReviewer::AutoReview, Some(ReviewDecision::Approved); "allow_rule_approved_by_auto_review")]
+#[test_case(ApprovalsReviewer::AutoReview, Some(ReviewDecision::denied("rejected by guardian")); "allow_rule_denied_by_auto_review")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn explicit_escalation_with_denied_reads(decision: Option<ReviewDecision>) -> Result<()> {
+async fn explicit_escalation_with_denied_reads(
+    reviewer: ApprovalsReviewer,
+    decision: Option<ReviewDecision>,
+) -> Result<()> {
     skip_if_no_network!(Ok(()));
     let server = start_mock_server().await;
     let home = Arc::new(TempDir::new()?);
-    if decision.is_none() {
+    let auto_review = reviewer == ApprovalsReviewer::AutoReview;
+    if decision.is_none() || auto_review {
         let rules = home.path().join("rules");
         fs::create_dir(&rules)?;
         fs::write(
@@ -3735,6 +3898,7 @@ async fn explicit_escalation_with_denied_reads(decision: Option<ReviewDecision>)
     let mut builder = test_codex()
         .with_home(home)
         .with_config(move |config| {
+            config.approvals_reviewer = reviewer;
             config.permissions.approval_policy = Constrained::allow_any(approval_policy);
             config.features.enable(Feature::UnifiedExec).unwrap();
             let mut file_system = PermissionProfile::workspace_write_with(
@@ -3779,27 +3943,45 @@ async fn explicit_escalation_with_denied_reads(decision: Option<ReviewDecision>)
         SandboxPermissions::RequireEscalated,
         /*justification*/ None,
     )?;
-    mount_sse_once(&server, sse(vec![event, ev_completed("run")])).await;
-    let response = mount_sse_once(&server, sse(vec![ev_completed("done")])).await;
+    let mut bodies = vec![sse(vec![event, ev_completed("run")])];
+    if auto_review {
+        let assessment = match &decision {
+            Some(ReviewDecision::Approved) => json!({"outcome": "allow"}),
+            Some(ReviewDecision::Denied { rejection }) => {
+                json!({"outcome": "deny", "rationale": rejection})
+            }
+            other => panic!("unexpected Guardian decision: {other:?}"),
+        };
+        bodies.push(sse(vec![
+            ev_assistant_message("guardian", &assessment.to_string()),
+            ev_completed("guardian"),
+        ]));
+    }
+    bodies.push(sse(vec![ev_completed("done")]));
+    let responses = mount_sse_sequence(&server, bodies).await;
     submit_turn_preserving_active_permission_profile(&test, "run the command", approval_policy)
         .await?;
     let approved = decision == Some(ReviewDecision::Approved);
-    let rejected = decision.is_some() && !approved;
-    if let Some(decision) = decision {
+    if !auto_review && let Some(decision) = &decision {
         let request = expect_exec_approval(&test, command).await;
         assert!(!outside_marker.exists() && !workspace_marker.exists());
         test.codex
             .submit(Op::ExecApproval {
                 id: request.effective_approval_id(),
                 turn_id: None,
-                decision,
+                decision: decision.clone(),
             })
             .await?;
     }
     wait_for_completion_without_approval(&test).await;
-    let result = parse_result(&response.single_request().function_call_output(call_id));
-    if rejected {
-        assert!(result.stdout.contains("rejected by user"), "{result:?}");
+    let requests = responses.requests();
+    let reviews = requests.iter().filter(|request| {
+        request.body_json()["client_metadata"]["x-openai-subagent"] == "guardian"
+    });
+    assert_eq!(reviews.count(), usize::from(auto_review));
+    let result = parse_result(&requests.last().unwrap().function_call_output(call_id));
+    if let Some(ReviewDecision::Denied { rejection }) = decision {
+        assert!(result.stdout.contains(&rejection), "{result:?}");
         assert!(!workspace_marker.exists());
     } else {
         assert_eq!(
@@ -3821,9 +4003,23 @@ async fn invalid_requested_prefix_rule_falls_back_for_compound_command() -> Resu
     let sandbox_policy_for_config = sandbox_policy.clone();
     let mut builder = test_codex().with_config(move |config| {
         config.permissions.approval_policy = Constrained::allow_any(approval_policy);
+        config.workspace_roots_explicit = false;
+        let permission_profile = PermissionProfile::from_legacy_sandbox_policy_for_cwd(
+            &sandbox_policy_for_config,
+            config.cwd.as_path(),
+        );
         config
-            .set_legacy_sandbox_policy(sandbox_policy_for_config)
-            .expect("set sandbox policy");
+            .permissions
+            .can_set_permission_profile(&permission_profile)
+            .expect("set permission profile");
+        config
+            .permissions
+            .set_workspace_roots(vec![config.cwd.clone()]);
+        config
+            .permissions
+            .set_permission_profile(permission_profile)
+            .expect("set permission profile");
+        config.workspace_roots = config.permissions.workspace_roots().to_vec();
     });
     let test = builder.build(&server).await?;
 
@@ -3874,9 +4070,23 @@ async fn approving_fallback_rule_for_compound_command_works() -> Result<()> {
     let sandbox_policy_for_config = sandbox_policy.clone();
     let mut builder = test_codex().with_config(move |config| {
         config.permissions.approval_policy = Constrained::allow_any(approval_policy);
+        config.workspace_roots_explicit = false;
+        let permission_profile = PermissionProfile::from_legacy_sandbox_policy_for_cwd(
+            &sandbox_policy_for_config,
+            config.cwd.as_path(),
+        );
         config
-            .set_legacy_sandbox_policy(sandbox_policy_for_config)
-            .expect("set sandbox policy");
+            .permissions
+            .can_set_permission_profile(&permission_profile)
+            .expect("set permission profile");
+        config
+            .permissions
+            .set_workspace_roots(vec![config.cwd.clone()]);
+        config
+            .permissions
+            .set_permission_profile(permission_profile)
+            .expect("set permission profile");
+        config.workspace_roots = config.permissions.workspace_roots().to_vec();
     });
     let test = builder.build(&server).await?;
 
@@ -4014,9 +4224,23 @@ allow_local_binding = true
         .with_cloud_config_bundle(managed_network_requirements_loader())
         .with_config(move |config| {
             config.permissions.approval_policy = Constrained::allow_any(approval_policy);
+            config.workspace_roots_explicit = false;
+            let permission_profile = PermissionProfile::from_legacy_sandbox_policy_for_cwd(
+                &sandbox_policy_for_config,
+                config.cwd.as_path(),
+            );
             config
-                .set_legacy_sandbox_policy(sandbox_policy_for_config)
-                .expect("set sandbox policy");
+                .permissions
+                .can_set_permission_profile(&permission_profile)
+                .expect("set permission profile");
+            config
+                .permissions
+                .set_workspace_roots(vec![config.cwd.clone()]);
+            config
+                .permissions
+                .set_permission_profile(permission_profile)
+                .expect("set permission profile");
+            config.workspace_roots = config.permissions.workspace_roots().to_vec();
         });
     let test = builder.build(&server).await?;
     assert!(
@@ -4626,9 +4850,23 @@ async fn compound_command_with_one_safe_command_still_requires_approval() -> Res
     let sandbox_policy_for_config = sandbox_policy.clone();
     let mut builder = test_codex().with_config(move |config| {
         config.permissions.approval_policy = Constrained::allow_any(approval_policy);
+        config.workspace_roots_explicit = false;
+        let permission_profile = PermissionProfile::from_legacy_sandbox_policy_for_cwd(
+            &sandbox_policy_for_config,
+            config.cwd.as_path(),
+        );
         config
-            .set_legacy_sandbox_policy(sandbox_policy_for_config)
-            .expect("set sandbox policy");
+            .permissions
+            .can_set_permission_profile(&permission_profile)
+            .expect("set permission profile");
+        config
+            .permissions
+            .set_workspace_roots(vec![config.cwd.clone()]);
+        config
+            .permissions
+            .set_permission_profile(permission_profile)
+            .expect("set permission profile");
+        config.workspace_roots = config.permissions.workspace_roots().to_vec();
     });
     let test = builder.build(&server).await?;
 

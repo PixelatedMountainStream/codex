@@ -1,10 +1,11 @@
+use super::UserInputRequest;
 use crate::app::app_server_requests::ResolvedAppServerRequest;
 use crate::bottom_pane::ApprovalRequest;
 use crate::bottom_pane::McpServerElicitationFormRequest;
 use crate::key_hint::KeyBinding;
 use crate::keymap::KeymapContextSet;
 use crate::render::renderable::Renderable;
-use codex_app_server_protocol::ToolRequestUserInputParams;
+use crate::terminal_program_status::ProgramStatusKind;
 use crossterm::event::KeyEvent;
 use std::time::Instant;
 
@@ -181,6 +182,16 @@ pub(crate) trait BottomPaneView: Renderable {
         false
     }
 
+    /// A queued prompt replaced the previous one. Ignore old input until the next draw.
+    fn queued_prompt_needs_draw(&self) -> bool {
+        false
+    }
+
+    /// The patch whose inline review should end when this prompt is answered.
+    fn current_patch_approval(&self) -> Option<&super::ApplyPatchApprovalRequest> {
+        None
+    }
+
     /// Try to handle approval request; return the original value if not
     /// consumed.
     fn try_consume_approval_request(
@@ -194,8 +205,8 @@ pub(crate) trait BottomPaneView: Renderable {
     /// consumed.
     fn try_consume_user_input_request(
         &mut self,
-        request: ToolRequestUserInputParams,
-    ) -> Option<ToolRequestUserInputParams> {
+        request: UserInputRequest,
+    ) -> Option<UserInputRequest> {
         Some(request)
     }
 
@@ -227,6 +238,13 @@ pub(crate) trait BottomPaneView: Renderable {
     /// Codex needs user input.
     fn terminal_title_requires_action(&self) -> bool {
         false
+    }
+
+    /// Classify interactive requests that prevent the agent from continuing.
+    ///
+    /// Ordinary settings and navigation views do not block a running agent.
+    fn program_status_blocked_kind(&self) -> Option<ProgramStatusKind> {
+        None
     }
 
     /// Return the next time-based redraw this view needs while it is active.

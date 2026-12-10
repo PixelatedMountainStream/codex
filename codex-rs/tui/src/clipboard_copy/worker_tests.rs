@@ -1,4 +1,4 @@
-//! Blocked backends leave UI work and teardown independent of clipboard progress.
+//! Clipboard delivery, cancellation, and isolation across TUI sessions.
 
 use super::*;
 use crate::clipboard_copy::CopyOutcome;
@@ -12,6 +12,85 @@ use crossterm::event::KeyEventKind;
 use crossterm::event::KeyModifiers;
 use pretty_assertions::assert_eq;
 use std::time::Duration;
+
+#[tokio::test]
+async fn test_tuis_paste_their_own_clipboard_and_primary_selections() {
+    let mut first = crate::tui::test_support::make_test_tui().unwrap();
+    let mut second = crate::tui::test_support::make_test_tui().unwrap();
+    let selection = crate::tui::SelectionCopy::on_select(
+        /*clipboard*/ true, /*primary*/ true, /*clear_selection*/ false,
+    );
+    for (tui, markdown, plain) in [
+        (&mut first, "**café**\n", "café\n"),
+        (&mut second, "**other**", "other"),
+    ] {
+        let mut redraws = crate::tui::test_support::record_frame_requests(tui);
+        let (result, _owner) = tui.copy_selection(markdown, CopyFormat::Markdown, selection, plain);
+        assert_eq!(result, Ok(CopyStatus::Pending(1)));
+        assert!(redraws.try_recv().expect("completion redraw") <= Instant::now());
+        assert_eq!(tui.clipboard.poll(), Some(&(1, Ok(CopyStatus::Confirmed))));
+    }
+    for (source, expected) in [
+        (PasteSource::Clipboard, "**café**\n"),
+        (PasteSource::Primary, "café\n"),
+    ] {
+        let _owner = first
+            .clipboard
+            .read_text(source, first.frame_requester())
+            .unwrap()
+            .unwrap();
+        first.clipboard.poll();
+        assert_eq!(
+            first.clipboard.take_text_result(),
+            Some(Ok(expected.into()))
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn cloud_config_completion_does_not_wait_for_the_clipboard() {
+    use crate::app::test_support::ClipboardHandoff;
+    use crate::app::test_support::wait_for_cloud_switch;
+
+    let mut tui = crate::tui::test_support::make_test_tui().unwrap();
+    let mut app = crate::app::test_support::make_test_app().await;
+    let (release, released) = mpsc::channel::<()>();
+    tui.clipboard
+        .start(
+            tui.frame_requester(),
+            |_, _, _| unreachable!("read-only clipboard fixture"),
+            move || {
+                move |_| {
+                    released.recv().map_err(|error| error.to_string())?;
+                    Ok("clipboard draft".into())
+                }
+            },
+        )
+        .unwrap();
+    app.start_clipboard_text_paste(
+        &mut tui,
+        PasteSource::Clipboard,
+        Some(KeyCode::Char('v')),
+        /*image_error*/ None,
+    );
+    assert!(tui.clipboard.is_busy());
+
+    tokio::time::timeout(
+        Duration::from_millis(/*millis*/ 1),
+        wait_for_cloud_switch(
+            &mut app,
+            &mut tui,
+            std::future::ready(Ok::<(), std::convert::Infallible>(())),
+            tokio_stream::pending(),
+            ClipboardHandoff::ContinueEditing,
+        ),
+    )
+    .await
+    .expect("Cloud can start while the clipboard request is blocked")
+    .unwrap();
+    assert!(tui.clipboard.is_busy());
+    release.send(()).unwrap();
+}
 
 #[tokio::test]
 async fn blocked_copy_allows_overlay_exit_rejects_backlog_and_wakes_completion() {
@@ -37,11 +116,11 @@ async fn blocked_copy_allows_overlay_exit_rejects_backlog_and_wakes_completion()
         crate::chatwidget::tests::make_chatwidget_manual_with_sender().await;
     chat.handle_server_notification(
         codex_app_server_protocol::ServerNotification::ItemCompleted(
-            codex_app_server_protocol::ItemCompletedNotification {
-                thread_id: String::new(),
-                turn_id: "turn-1".into(),
-                completed_at_ms: 0,
-                item: codex_app_server_protocol::ThreadItem::AgentMessage {
+            codex_app_server_protocol::ItemCompletedNotification::new(
+                String::new(),
+                "turn-1".into(),
+                codex_app_server_protocol::ThreadItemPayload::AgentMessage {
+                    moderation: None,
                     id: "msg-1".into(),
                     text: "café\nsecond line".into(),
                     phase: None,
@@ -49,7 +128,9 @@ async fn blocked_copy_allows_overlay_exit_rejects_backlog_and_wakes_completion()
                     delivery: None,
                     questions: None,
                 },
-            },
+                /*started_at_ms*/ None,
+                /*completed_at_ms*/ 0,
+            ),
         ),
         /*replay_kind*/ None,
     );
@@ -84,6 +165,7 @@ async fn blocked_copy_allows_overlay_exit_rejects_backlog_and_wakes_completion()
         RuntimeKeymap::defaults().pager,
         /*copy_on_select*/ false,
         /*mouse_scroll_speed*/ 1.0,
+        /*bidi_layout*/ false,
     );
     overlay
         .handle_event(
@@ -237,7 +319,7 @@ fn drop_waits_for_response_channel_disconnect() {
     let (requests, _incoming) = mpsc::channel();
     let (outgoing, responses) = mpsc::sync_channel(/*bound*/ 0);
     let mut worker = ClipboardWorker::default();
-    worker.requests = Some(requests);
+    worker.backend = Backend::Thread(requests);
     worker.responses = Some(responses);
     worker
         .copy(
@@ -253,7 +335,7 @@ fn drop_waits_for_response_channel_disconnect() {
             outgoing
                 .send(Response {
                     result: Ok(CopyStatus::Confirmed),
-                    terminal_text: None,
+                    terminal_sequence: None,
                 })
                 .unwrap();
         }
@@ -327,6 +409,8 @@ async fn right_click_paste_uses_normal_input_and_discards_stale_reads() {
         (None, "disable", "draft "),
         (Some(ctrl_v), "none", "draft café\nsecond line\n"),
         (Some(shift_insert), "none", "draft café\nsecond line\n"),
+        (Some(ctrl_v), "submit", "draft café\nsecond line\n"),
+        (Some(ctrl_v), "queue", "draft café\nsecond line\n"),
         (Some(ctrl_v), "native", "draft native"),
         (Some(shift_insert), "edit", "replacement"),
         (Some(ctrl_v), "click", "draft "),
@@ -342,10 +426,15 @@ async fn right_click_paste_uses_normal_input_and_discards_stale_reads() {
         };
         app.chat_widget.apply_external_edit("draft ".into());
         // Cover a read still running, and a completed read awaiting its Draw.
-        let read_completed = shortcut == Some(ctrl_v) && change == "none";
+        let read_completed = shortcut == Some(ctrl_v) && matches!(change, "none" | "queue");
         if shortcut.is_some() {
             // Enter at the NoImage fallback, independently of the host clipboard.
-            app.start_clipboard_text_paste(&mut tui, PasteSource::Clipboard, shortcut);
+            app.start_clipboard_text_paste(
+                &mut tui,
+                PasteSource::Clipboard,
+                shortcut,
+                /*image_error*/ None,
+            );
         } else {
             app.handle_tui_event(&mut tui, &mut server, TuiEvent::Mouse(click))
                 .await
@@ -407,7 +496,41 @@ async fn right_click_paste_uses_normal_input_and_discards_stale_reads() {
             .await
             .unwrap();
         }
-        if change == "native" {
+        if matches!(change, "submit" | "queue") {
+            let code = if change == "submit" {
+                KeyCode::Enter
+            } else {
+                KeyCode::Tab
+            };
+            for kind in [
+                KeyEventKind::Press,
+                KeyEventKind::Repeat,
+                KeyEventKind::Release,
+            ] {
+                app.handle_tui_event(
+                    &mut tui,
+                    &mut server,
+                    TuiEvent::Key(KeyEvent {
+                        kind,
+                        ..code.into()
+                    }),
+                )
+                .await
+                .unwrap();
+            }
+            assert_eq!(app.chat_widget.composer_text_with_pending(), "draft ");
+            if change == "submit" {
+                insta::assert_snapshot!(
+                    "pending_clipboard_submit",
+                    crate::chatwidget::tests::helpers::normalize_snapshot_paths(
+                        crate::chatwidget::tests::helpers::render_bottom_popup(
+                            &app.chat_widget,
+                            /*width*/ 80
+                        )
+                    )
+                );
+            }
+        } else if change == "native" {
             app.handle_tui_event(&mut tui, &mut server, TuiEvent::Paste("native".into()))
                 .await
                 .unwrap();
@@ -509,19 +632,107 @@ fn expired_text_read_rejects_backlog_and_discards_late_completion() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn cloud_handoff_keeps_an_owned_clipboard_read_until_completion_or_input() {
+    use crate::app::test_support::ClipboardHandoff;
+    use codex_config::types::RightClickPaste;
+    use crossterm::event::MouseButton;
+    use crossterm::event::MouseEvent;
+    use crossterm::event::MouseEventKind;
+
+    let shortcut = Some(KeyCode::Char('v'));
+    for (shortcut, cancellation) in [
+        (None, None),
+        (shortcut, None),
+        (shortcut, Some(TuiEvent::FocusLost)),
+        (shortcut, Some(TuiEvent::Key(KeyCode::Enter.into()))),
+    ] {
+        let mut app = crate::app::test_support::make_test_app().await;
+        let mut tui = crate::tui::test_support::make_test_tui().unwrap();
+        app.chat_widget.apply_external_edit("draft ".into());
+        app.local_settings.tui.right_click_paste = RightClickPaste::On;
+        app.local_settings.transcript_mode = crate::transcript_mode::TranscriptMode::Owned;
+        tui.set_owned_screen(shortcut.is_none()).unwrap();
+        let (requests, incoming) = mpsc::channel();
+        tui.clipboard.backend = Backend::Thread(requests);
+
+        let (events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel();
+        if shortcut.is_some() {
+            // Start at the Windows NoImage fallback without accessing the host clipboard.
+            app.start_clipboard_text_paste(
+                &mut tui,
+                PasteSource::Clipboard,
+                shortcut,
+                /*image_error*/ None,
+            );
+        } else {
+            events_tx
+                .send(TuiEvent::Key(KeyCode::Char('x').into()))
+                .unwrap();
+            events_tx
+                .send(TuiEvent::Mouse(MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Right),
+                    column: 1,
+                    row: 1,
+                    modifiers: KeyModifiers::NONE,
+                }))
+                .unwrap();
+        }
+        let (prepared_tx, prepared_rx) = tokio::sync::oneshot::channel();
+        let events = tokio_stream::wrappers::UnboundedReceiverStream::new(events_rx);
+        let expected = if shortcut.is_none() {
+            "draft xpasted"
+        } else if cancellation.is_some() {
+            "draft "
+        } else {
+            "draft pasted"
+        };
+        {
+            let wait = crate::app::wait_for_cloud_switch(
+                &mut app,
+                &mut tui,
+                prepared_rx,
+                events,
+                ClipboardHandoff::SettleBeforeNextView,
+            );
+            tokio::pin!(wait);
+            assert!(futures::poll!(&mut wait).is_pending());
+            let Request::Read { response, .. } = incoming.try_recv().expect("clipboard text read")
+            else {
+                panic!("expected a clipboard text read");
+            };
+            prepared_tx.send(()).unwrap();
+            assert!(futures::poll!(&mut wait).is_pending());
+            // Let the immediate terminal drain expire while the read is still outstanding.
+            tokio::time::advance(Duration::from_millis(20)).await;
+            assert!(futures::poll!(&mut wait).is_pending());
+            events_tx.send(TuiEvent::Draw).unwrap();
+            assert!(futures::poll!(&mut wait).is_pending());
+
+            if let Some(event) = cancellation {
+                events_tx.send(event).unwrap();
+            }
+            response.send(Ok("pasted".into())).unwrap();
+            events_tx.send(TuiEvent::Draw).unwrap();
+            wait.await.unwrap();
+        }
+        assert_eq!(app.chat_widget.composer_text_with_pending(), expected);
+    }
+}
+
 #[test]
 fn latest_primary_is_published_before_read_but_does_not_preempt_explicit_copy() {
     let frames = FrameRequester::test_dummy();
     let (requests, incoming) = mpsc::channel();
     let (outgoing, responses) = mpsc::channel();
     let mut worker = ClipboardWorker::default();
-    worker.requests = Some(requests);
+    worker.backend = Backend::Thread(requests);
     worker.responses = Some(responses);
     let complete = || {
         outgoing
             .send(Response {
                 result: Ok(CopyStatus::Confirmed),
-                terminal_text: None,
+                terminal_sequence: None,
             })
             .unwrap();
     };
@@ -599,7 +810,7 @@ fn cancelling_owners_after_poll_drops_deferred_work_without_releasing_worker_ear
     let (requests, incoming) = mpsc::channel();
     let (outgoing, responses) = mpsc::channel();
     let mut worker = ClipboardWorker::default();
-    worker.requests = Some(requests);
+    worker.backend = Backend::Thread(requests);
     worker.responses = Some(responses);
     worker
         .copy("active".into(), CopyFormat::PlainText, frames.clone())
@@ -624,7 +835,7 @@ fn cancelling_owners_after_poll_drops_deferred_work_without_releasing_worker_ear
     outgoing
         .send(Response {
             result: Ok(CopyStatus::Confirmed),
-            terminal_text: None,
+            terminal_sequence: None,
         })
         .unwrap();
     worker.poll();

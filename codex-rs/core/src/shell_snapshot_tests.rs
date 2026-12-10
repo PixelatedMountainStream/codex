@@ -275,7 +275,9 @@ async fn inactive_profiles_keep_snapshots_but_active_brokers_require_sandbox() -
     use codex_protocol::protocol::EnvironmentConfigState;
     use codex_protocol::protocol::TurnEnvironmentSelection;
     use codex_sandboxing::SandboxManager;
+    use codex_sandboxing::SandboxSelection;
     use codex_sandboxing::SandboxType;
+    use codex_sandboxing::SandboxablePreference;
     use tokio_util::sync::CancellationToken;
 
     let dir = tempdir()?;
@@ -316,6 +318,7 @@ async fn inactive_profiles_keep_snapshots_but_active_brokers_require_sandbox() -
     )?;
     let started_proxy = network_spec
         .start_proxy(
+            crate::NetworkProxyHosting::Local,
             &permission_profile,
             codex_network_proxy::ManagedProxyRouting::SharedIngress,
             codex_network_proxy::LocalBindingPolicy::DefaultFalse,
@@ -376,6 +379,7 @@ async fn inactive_profiles_keep_snapshots_but_active_brokers_require_sandbox() -
         /*prefer_executor_snapshots*/ false,
     );
     let mut config = EnvironmentConfig {
+        environment_hooks: Default::default(),
         allow_login_shell: false,
         workspace_roots: Vec::new(),
         windows_sandbox_level: WindowsSandboxLevel::Disabled,
@@ -384,6 +388,7 @@ async fn inactive_profiles_keep_snapshots_but_active_brokers_require_sandbox() -
         permission_profile: PermissionProfileSnapshot::legacy(permission_profile),
         shell_environment_policy: ShellEnvironmentPolicy::default(),
         exec_policy: None,
+        plugins: Default::default(),
         mcp_policy: None,
         network_policy: None,
         selected_capability_roots: Vec::new(),
@@ -396,6 +401,7 @@ async fn inactive_profiles_keep_snapshots_but_active_brokers_require_sandbox() -
         snapshot_builder.clone(),
         TurnEnvironmentSnapshot::default(),
         /*non_blocking_snapshots*/ false,
+        /*executor_discovery*/ None,
     );
     environments.update_selections(&[TurnEnvironmentSelection {
         selected_capability_roots: Default::default(),
@@ -415,7 +421,9 @@ async fn inactive_profiles_keep_snapshots_but_active_brokers_require_sandbox() -
     ] {
         environments.set_snapshot_credential_broker(state.clone());
         let turn = environments.snapshot().await;
-        let environment = turn.primary().expect("local environment");
+        let environment = turn
+            .resolve_env(/*target*/ None)
+            .expect("local environment");
         let snapshot = timeout(SNAPSHOT_TIMEOUT, environment.shell_snapshot.clone()).await?;
         assert_eq!(snapshot.is_some(), expect_snapshot);
         assert_eq!(environment.shell_snapshot_v2_supported, expect_snapshot);
@@ -424,7 +432,10 @@ async fn inactive_profiles_keep_snapshots_but_active_brokers_require_sandbox() -
         let next = environments.snapshot().await;
         assert!(Arc::ptr_eq(
             &environment.shell_snapshot_cache,
-            &next.primary().expect("next turn").shell_snapshot_cache,
+            &next
+                .resolve_env(/*target*/ None)
+                .expect("next turn")
+                .shell_snapshot_cache,
         ));
         if matches!(state, SnapshotCredentialBrokerState::Ready(_)) {
             config
@@ -436,7 +447,7 @@ async fn inactive_profiles_keep_snapshots_but_active_brokers_require_sandbox() -
             assert!(!Arc::ptr_eq(
                 &environment.shell_snapshot_cache,
                 &updated
-                    .primary()
+                    .resolve_env(/*target*/ None)
                     .expect("updated turn")
                     .shell_snapshot_cache,
             ));
@@ -447,11 +458,19 @@ async fn inactive_profiles_keep_snapshots_but_active_brokers_require_sandbox() -
                 snapshot_builder.clone(),
                 updated.clone(),
                 /*non_blocking_snapshots*/ false,
+                /*executor_discovery*/ None,
             );
+            child.activate_configured(async_channel::unbounded().0);
             let child = child.snapshot().await;
             assert!(!Arc::ptr_eq(
-                &updated.primary().expect("parent turn").shell_snapshot_cache,
-                &child.primary().expect("child turn").shell_snapshot_cache,
+                &updated
+                    .resolve_env(/*target*/ None)
+                    .expect("parent turn")
+                    .shell_snapshot_cache,
+                &child
+                    .resolve_env(/*target*/ None)
+                    .expect("child turn")
+                    .shell_snapshot_cache,
             ));
         }
     }
@@ -472,7 +491,9 @@ async fn inactive_profiles_keep_snapshots_but_active_brokers_require_sandbox() -
     ));
     environments.set_active_thread_defaults(config.clone());
     let turn = environments.snapshot().await;
-    let environment = turn.primary().expect("brokered environment");
+    let environment = turn
+        .resolve_env(/*target*/ None)
+        .expect("brokered environment");
     let mut tool_config = crate::config::ConfigBuilder::without_managed_config_for_tests()
         .codex_home(dir.path().to_path_buf())
         .build()
@@ -488,7 +509,10 @@ async fn inactive_profiles_keep_snapshots_but_active_brokers_require_sandbox() -
     let cancellation = CancellationToken::new();
     let mut attempt = SandboxAttempt {
         sandbox_override: SandboxOverride::NoOverride,
-        sandbox: SandboxType::None,
+        local_selection: SandboxSelection::Platform {
+            preference: SandboxablePreference::Auto,
+            windows_sandbox: SandboxType::None,
+        },
         sandbox_requested: false,
         permissions: &permissions,
         exec_server_permissions: &permissions,
@@ -595,7 +619,7 @@ async fn inactive_profiles_keep_snapshots_but_active_brokers_require_sandbox() -
         (original_config, false),
     ] {
         proxy
-            .replace_config_state(codex_network_proxy::build_config_state(
+            .replace_config_state(codex_network_proxy::ConfigState::new(
                 config,
                 codex_network_proxy::NetworkProxyConstraints::default(),
                 codex_utils_path_uri::Platform::native(),
@@ -644,7 +668,7 @@ async fn inactive_profiles_keep_snapshots_but_active_brokers_require_sandbox() -
         let mut config = proxy.current_cfg().await?;
         config.set_credential_broker_openai_base_url(Some("https://new-gateway.example/v1"));
         proxy
-            .replace_config_state(codex_network_proxy::build_config_state(
+            .replace_config_state(codex_network_proxy::ConfigState::new(
                 config,
                 codex_network_proxy::NetworkProxyConstraints::default(),
                 codex_utils_path_uri::Platform::native(),
@@ -716,6 +740,7 @@ async fn credential_snapshot_proxy() -> Result<crate::config::StartedNetworkProx
     )?;
     Ok(network_spec
         .start_proxy(
+            crate::NetworkProxyHosting::Local,
             &permission_profile,
             codex_network_proxy::ManagedProxyRouting::SharedIngress,
             codex_network_proxy::LocalBindingPolicy::DefaultFalse,
@@ -735,6 +760,8 @@ async fn snapshot_discovers_and_redacts_shell_initialized_credentials() -> Resul
     std::fs::write(
         &startup,
         "unset GITHUB_ENTERPRISE_TOKEN UNSET_AUTH_HEADER\n\
+         export DENO_CERT=profile.pem\n\
+         export CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE=\"$SSL_CERT_FILE\"\n\
          export GH_TOKEN='ghp_shell_only_secret'\n\
          export AUTH_HEADER=\"Bearer $GH_TOKEN\"\n\
          declare -rx GITHUB_TOKEN='ghp_readonly_secret'\n\
@@ -855,6 +882,8 @@ async fn snapshot_discovers_and_redacts_shell_initialized_credentials() -> Resul
     }
     assert!(!snapshot.contains("attacker.example"));
     assert!(!snapshot.contains("CODEX_NETWORK_PROXY_BROKERED_CREDENTIALS"));
+    assert!(snapshot.contains(r#"DENO_CERT="profile.pem""#));
+    assert!(!snapshot.contains("CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE="));
     assert!(snapshot.contains("api.snapshot.example"));
     assert!(!snapshot.contains("attacker.vendor.example"));
     assert!(snapshot.contains("IDENTITY_SEEN=\"missing\""));
@@ -972,7 +1001,9 @@ async fn snapshot_discovers_and_redacts_shell_initialized_credentials() -> Resul
         inherited_discovery_env.get("GH_HOST").map(String::as_str),
         Some("github.inherited.example")
     );
-    network_proxy.apply_to_env(&mut inherited_discovery_env);
+    network_proxy
+        .apply_to_env(&mut inherited_discovery_env)
+        .unwrap();
     let mut inherited_allowed_env = HashMap::from([(
         "GH_ENTERPRISE_TOKEN".to_string(),
         inherited_secret.to_string(),
@@ -985,7 +1016,9 @@ async fn snapshot_discovers_and_redacts_shell_initialized_credentials() -> Resul
             .binding_keys,
         &[],
     );
-    network_proxy.apply_to_env(&mut inherited_allowed_env);
+    network_proxy
+        .apply_to_env(&mut inherited_allowed_env)
+        .unwrap();
     assert_eq!(
         inherited_allowed_env.get("GH_HOST").map(String::as_str),
         Some("github.inherited.example")
@@ -1087,7 +1120,9 @@ async fn snapshot_discovers_and_redacts_shell_initialized_credentials() -> Resul
     assert!(!explicit_vendor_env.contains_key("VENDOR_HOST"));
     assert_ne!(explicit_vendor_env["VENDOR_PASSWORD"], "pin_abcdefgh");
     let prepared_vendor_env = explicit_vendor_env.clone();
-    network_proxy.apply_to_env(&mut explicit_vendor_env);
+    network_proxy
+        .apply_to_env(&mut explicit_vendor_env)
+        .unwrap();
     assert_eq!(explicit_vendor_env, prepared_vendor_env);
 
     let current_vendor_host = "https://api.current-vendor.example/v2";
@@ -1207,7 +1242,9 @@ async fn snapshot_discovers_and_redacts_shell_initialized_credentials() -> Resul
         ),
         ("LOCAL_URL".to_string(), String::new()),
     ]);
-    network_proxy.apply_to_env_for_snapshot(&mut cleared_local_context);
+    network_proxy
+        .apply_to_env_for_snapshot(&mut cleared_local_context)
+        .unwrap();
     env = credential_context
         .prepare_child_environment(&network_proxy, env, Some("snapshot-child"))?
         .env;
@@ -1424,7 +1461,9 @@ async fn snapshot_discovers_and_restores_inherited_credential_aliases() -> Resul
         "GH_TOKEN".to_string(),
         "ghp_hidden_alias_secret".to_string(),
     )]);
-    network_proxy.apply_to_env(&mut previously_brokered_env);
+    network_proxy
+        .apply_to_env(&mut previously_brokered_env)
+        .unwrap();
     let inherited_credential_broker = SnapshotCredentialBroker {
         network_proxy: network_proxy.clone(),
         shell_environment_policy: ShellEnvironmentPolicy {
@@ -1666,7 +1705,7 @@ async fn snapshot_discovers_and_restores_inherited_credential_aliases() -> Resul
         }
 
         restored.insert("GH_HOST".to_string(), "github.later.example".to_string());
-        network_proxy.apply_to_env(&mut restored);
+        network_proxy.apply_to_env(&mut restored).unwrap();
         assert_ne!(
             restored.get("GH_ENTERPRISE_TOKEN").map(String::as_str),
             Some(real)

@@ -7,7 +7,9 @@ use super::WorldStateHash;
 use super::WorldStateSection;
 use super::WorldStateUpdate;
 use crate::context::ContextualUserFragment;
+use codex_protocol::models::ContentItem;
 use codex_protocol::models::ContentItemKind;
+use codex_protocol::models::input_text;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -37,8 +39,8 @@ impl ContextualUserFragment for PersistentModeState {
         ("<persistent_mode>", "</persistent_mode>")
     }
 
-    fn body(&self) -> String {
-        format!("\n{}\n", self.instructions)
+    fn body(&self) -> ContentItem {
+        input_text(format!("\n{}\n", self.instructions))
     }
 }
 
@@ -52,17 +54,17 @@ impl PersistentModeState {
     pub(crate) fn new(
         enabled: bool,
         instructions_template: &str,
-        send_user_message_async_available: bool,
+        approval_request_tool: Option<&str>,
+        async_message_tool: &str,
     ) -> Self {
         let instructions = if enabled {
-            instructions_template.trim().replace(
-                "{{ approval_request_channel }}",
-                if send_user_message_async_available {
-                    " via functions.send_user_message_async"
-                } else {
-                    ""
-                },
-            )
+            let channel = approval_request_tool
+                .map(|tool| format!(" via {tool}"))
+                .unwrap_or_default();
+            instructions_template
+                .trim()
+                .replace("{{ approval_request_channel }}", &channel)
+                .replace("{{ async_message_tool }}", async_message_tool)
         } else {
             String::new()
         };

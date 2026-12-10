@@ -12,7 +12,7 @@ fn force_pet_image_support(chat: &mut ChatWidget) {
 
 fn force_tmux_pet_image_unsupported(chat: &mut ChatWidget) {
     chat.set_pet_image_support_for_tests(crate::pets::PetImageSupport::Unsupported(
-        crate::pets::PetImageUnsupportedReason::Tmux,
+        crate::pets::PetImageUnsupportedReason::RequiresVirtualPlacement,
     ));
 }
 
@@ -24,7 +24,7 @@ fn force_terminal_pet_image_unsupported(chat: &mut ChatWidget) {
 
 fn force_old_iterm2_pet_image_unsupported(chat: &mut ChatWidget) {
     chat.set_pet_image_support_for_tests(crate::pets::PetImageSupport::Unsupported(
-        crate::pets::PetImageUnsupportedReason::Iterm2TooOld,
+        crate::pets::PetImageUnsupportedReason::UpgradeRequired,
     ));
 }
 
@@ -120,7 +120,7 @@ async fn service_tier_commands_and_saved_selection_respect_independent_speed_pol
             })
             .collect();
         preset.default_service_tier = Some("ultrafast".to_string());
-        chat.model_catalog = std::sync::Arc::new(ModelCatalog::new(vec![preset]));
+        set_test_model_catalog(&mut chat, vec![preset]);
         chat.set_feature_enabled(Feature::FastMode, fast_enabled);
         chat.set_feature_enabled(Feature::UltrafastMode, ultrafast_enabled);
         chat.set_service_tier(Some("ultrafast".to_string()));
@@ -173,7 +173,7 @@ async fn service_tier_commands_lowercase_catalog_names() {
         .find(|tier| tier.id == ServiceTier::Fast.request_value())
         .expect("fast tier")
         .name = "Fast".to_string();
-    chat.model_catalog = std::sync::Arc::new(ModelCatalog::new(vec![preset]));
+    set_test_model_catalog(&mut chat, vec![preset]);
 
     assert_eq!(
         chat.current_model_service_tier_commands(),
@@ -227,6 +227,37 @@ async fn slash_recap_requests_generation_for_current_thread() {
             thread_id: requested_thread_id,
         }) if requested_thread_id == thread_id
     );
+}
+
+#[tokio::test]
+async fn queued_and_offline_dispatches_rank_the_next_slash_menu() {
+    let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.bottom_pane
+        .set_composer_text("/config".into(), vec![], vec![]);
+    chat.handle_restricted_key(
+        KeyCode::Enter.into(),
+        crate::bottom_pane::RestrictedInputMode::Disconnected,
+    );
+    chat.handle_key_event(KeyCode::Esc.into());
+    let select = |chat: &mut ChatWidget, input: &str| {
+        chat.bottom_pane
+            .set_composer_text(input.into(), vec![], vec![]);
+        chat.bottom_pane.handle_key_event(KeyCode::Enter.into())
+    };
+    assert_eq!(
+        select(&mut chat, "/"),
+        InputResult::Command(SlashCommand::Config)
+    );
+    for _ in 0..2 {
+        chat.submit_queued_slash_prompt(UserMessage::from("/statusline model").into());
+    }
+    for (input, expected) in [
+        ("/", SlashCommand::Statusline),
+        ("/sta", SlashCommand::Statusline),
+        ("/status", SlashCommand::Status),
+    ] {
+        assert_eq!(select(&mut chat, input), InputResult::Command(expected));
+    }
 }
 
 #[tokio::test]
@@ -418,6 +449,15 @@ async fn assert_cancelled_queued_menu_drains_next_input(
     complete_turn_with_message(&mut chat, "turn-1", Some("done"));
 
     assert_eq!(chat.input_queue.queued_user_messages.len(), 1);
+    if command.trim() == "/permissions" {
+        assert!(
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .any(|event| matches!(event, AppEvent::OpenPermissionsPopup)),
+            "permission menu must go through the app"
+        );
+        assert_matches!(op_rx.try_recv(), Err(TryRecvError::Empty));
+        chat.open_permissions_popup();
+    }
     let popup = render_bottom_popup(&chat, /*width*/ 80);
     assert!(
         popup.contains(expected_popup_text),
@@ -456,7 +496,7 @@ async fn queued_slash_menu_cancel_drains_next_input() {
     )
     .await;
     assert_cancelled_queued_menu_drains_next_input(
-        "/permissions",
+        "/permissions   ",
         "Update Model Permissions",
         KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
     )
@@ -470,7 +510,7 @@ async fn queued_settings_selection_applies_before_next_input() {
     let mut preset = get_available_model(&chat, "gpt-5.6-terra");
     preset.supported_reasoning_efforts.truncate(1);
     let selected_effort = preset.supported_reasoning_efforts[0].effort.clone();
-    chat.model_catalog = std::sync::Arc::new(ModelCatalog::new(vec![preset]));
+    set_test_model_catalog(&mut chat, vec![preset]);
     handle_turn_started(&mut chat, "turn-1");
 
     queue_composer_text_with_tab(&mut chat, "/model");
@@ -491,6 +531,10 @@ async fn queued_settings_selection_applies_before_next_input() {
             AppEvent::OpenReasoningPopup { model } => chat.open_reasoning_popup(model),
             AppEvent::UpdateModel(model) => chat.set_model(&model),
             AppEvent::UpdateReasoningEffort(effort) => chat.set_reasoning_effort(effort),
+            AppEvent::ApplyModelSelection { model, effort } => {
+                chat.set_model(&model);
+                chat.set_reasoning_effort(effort);
+            }
             AppEvent::SettingsSelectionClosed => {
                 chat.app_event_tx.send(AppEvent::SettingsSelectionSettled);
             }
@@ -680,7 +724,6 @@ async fn queued_unknown_slash_reports_error_when_dequeued() {
     );
     assert!(chat.input_queue.queued_user_messages.is_empty());
 
-    chat.set_feature_enabled(Feature::Worktrees, /*enabled*/ true);
     chat.set_local_worktree_operations(/*enabled*/ false);
     let drain = chat.submit_queued_slash_prompt(UserMessage::from("/worktree extra").into());
     assert_matches!(drain, QueueDrain::Continue);
@@ -795,6 +838,7 @@ async fn goal_slash_command_uses_plain_text_for_mentions() {
             mention: "figma".to_string(),
             path: "app://figma".to_string(),
         }],
+        crate::bottom_pane::CommandPrefixHandling::default(),
     );
 
     chat.handle_key_event(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
@@ -1239,6 +1283,7 @@ async fn interrupted_merged_message_history_encodes_mentions_once() {
             mention: "figma".to_string(),
             path: "app://figma".to_string(),
         }],
+        crate::bottom_pane::CommandPrefixHandling::default(),
     );
 
     chat.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -1618,11 +1663,11 @@ async fn slash_copy_picker_uses_completed_commentary_during_active_turn() {
     let commentary = "Here is the command:\n\n```sh\necho current\n```";
     let current_thread_id = chat.thread_id.map(|id| id.to_string()).unwrap_or_default();
     chat.handle_server_notification(
-        ServerNotification::ItemCompleted(ItemCompletedNotification {
-            thread_id: current_thread_id,
-            turn_id: "active".to_string(),
-            completed_at_ms: 0,
-            item: AppServerThreadItem::AgentMessage {
+        ServerNotification::ItemCompleted(ItemCompletedNotification::new(
+            current_thread_id,
+            "active".to_string(),
+            AppServerThreadItemPayload::AgentMessage {
+                moderation: None,
                 id: "active-commentary".to_string(),
                 text: commentary.to_string(),
                 phase: Some(MessagePhase::Commentary),
@@ -1630,7 +1675,9 @@ async fn slash_copy_picker_uses_completed_commentary_during_active_turn() {
                 delivery: None,
                 questions: None,
             },
-        }),
+            /*started_at_ms*/ None,
+            /*completed_at_ms*/ 0,
+        )),
         /*replay_kind*/ None,
     );
     while rx.try_recv().is_ok() {}
@@ -1652,15 +1699,16 @@ async fn slash_copy_state_tracks_plan_item_completion() {
     let plan_text = "## Plan\n\n1. Build it\n2. Test it\n\n```sh\r\njust test  \r\n```".to_string();
 
     chat.handle_server_notification(
-        ServerNotification::ItemCompleted(ItemCompletedNotification {
-            thread_id: String::new(),
-            turn_id: "turn-1".to_string(),
-            completed_at_ms: 0,
-            item: AppServerThreadItem::Plan {
+        ServerNotification::ItemCompleted(ItemCompletedNotification::new(
+            String::new(),
+            "turn-1".to_string(),
+            AppServerThreadItemPayload::Plan {
                 id: "plan-1".to_string(),
                 text: plan_text.clone(),
             },
-        }),
+            /*started_at_ms*/ None,
+            /*completed_at_ms*/ 0,
+        )),
         /*replay_kind*/ None,
     );
     handle_turn_completed(&mut chat, "turn-1", /*duration_ms*/ None);
@@ -1841,7 +1889,7 @@ async fn slash_copy_picker_previews_whole_response_code_blocks_and_blockquotes()
 }
 
 #[tokio::test]
-async fn slash_copy_picker_copies_status_fields_and_preserves_source_after_copying() {
+async fn status_copies_the_open_report_from_any_tab() {
     let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(Some("gpt-5.5")).await;
     let session_id = "00000000-0000-0000-0000-000000000123";
     chat.thread_id = Some(ThreadId::from_string(session_id).expect("valid thread ID"));
@@ -1849,20 +1897,18 @@ async fn slash_copy_picker_copies_status_fields_and_preserves_source_after_copyi
     chat.config.cwd = test_path_buf("/workspace").abs();
     let directory = chat.config.cwd.display().to_string();
     chat.dispatch_command(SlashCommand::Status);
-    drain_insert_history(&mut rx);
-
-    // The picker must copy the status that was displayed, not newer widget settings.
     chat.config.cwd = test_path_buf("/another-workspace").abs();
     chat.thread_name = Some("New name".to_string());
-    chat.dispatch_command(SlashCommand::Copy);
-    assert_chatwidget_snapshot!(
-        "slash_copy_picker_status_fields",
-        render_bottom_popup(&chat, /*width*/ 100)
-            .replace(&directory, "[[workspace]]")
-            .replace(crate::version::CODEX_CLI_VERSION, "VERSION"),
-    );
-    chat.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-    let (whole_status, label) = next_copy_selection(&mut rx);
+
+    chat.handle_key_event(KeyCode::Char('c').into());
+    let Ok(AppEvent::CopySelection {
+        text: whole_status,
+        label,
+        ..
+    }) = rx.try_recv()
+    else {
+        panic!("expected the open report");
+    };
     assert_eq!(label, "Whole status");
     assert_chatwidget_snapshot!(
         "slash_copy_whole_status",
@@ -1870,115 +1916,49 @@ async fn slash_copy_picker_copies_status_fields_and_preserves_source_after_copyi
             .replace(&directory, "[[workspace]]")
             .replace(crate::version::CODEX_CLI_VERSION, "VERSION"),
     );
-    let expected = [
-        ("Whole status", whole_status.as_str()),
-        ("Model", "gpt-5.5"),
-        ("Directory", directory.as_str()),
-        ("Thread name", "Clipboard example"),
-        ("Session ID", session_id),
-    ];
-    for (index, (label, value)) in expected.into_iter().enumerate() {
-        chat.dispatch_command(SlashCommand::Copy);
-        let shortcut =
-            char::from_digit((index + 1) as u32, /*radix*/ 10).expect("numeric shortcut");
-        chat.handle_key_event(KeyEvent::new(KeyCode::Char(shortcut), KeyModifiers::NONE));
-        assert_eq!(
-            next_copy_selection(&mut rx),
-            (value.to_string(), label.to_string())
-        );
-        chat.show_copy_result(label, Ok(crate::clipboard_copy::CopyStatus::Confirmed));
-        drain_insert_history(&mut rx);
-        assert!(chat.bottom_pane.no_modal_or_popup_active());
+    chat.handle_key_event(KeyCode::Down.into());
+    chat.handle_key_event(KeyCode::Enter.into());
+    assert_matches!(rx.try_recv(), Ok(AppEvent::CopySelection { text, .. }) if text.as_ref() == "gpt-5.5");
+    for _ in 0..2 {
+        chat.handle_key_event(KeyCode::Right.into());
+        chat.handle_key_event(KeyCode::End.into());
+        chat.handle_key_event(KeyCode::Char('c').into());
+        assert_matches!(rx.try_recv(), Ok(AppEvent::CopySelection { text, .. }) if text == whole_status);
     }
     assert_matches!(op_rx.try_recv(), Err(TryRecvError::Empty));
 }
 
 #[tokio::test]
-async fn slash_copy_status_omits_missing_fields_and_copies_full_directory() {
+async fn status_copies_a_wrapped_directory_in_full() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(Some("gpt-5.4")).await;
-    chat.config.cwd = test_path_buf(&format!("/workspace/{}", "nested/".repeat(/*n*/ 20))).abs();
+    chat.config.cwd =
+        test_path_buf(&format!("/workspace/{}", "nested/日本語/".repeat(/*n*/ 20))).abs();
     let directory = chat.config.cwd.display().to_string();
-    chat.thread_name = Some(String::new());
     chat.dispatch_command(SlashCommand::Status);
-    drain_insert_history(&mut rx);
-
-    chat.dispatch_command(SlashCommand::Copy);
-    let popup = render_bottom_popup(&chat, /*width*/ 80);
-    assert!(popup.contains("2. Model"));
-    assert!(popup.contains("3. Directory"));
-    assert!(!popup.contains("Thread name"));
-    assert!(!popup.contains("Session ID"));
-    chat.handle_key_event(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
-    assert_eq!(
-        next_copy_selection(&mut rx),
-        (directory, "Directory".to_string())
-    );
+    chat.handle_key_event(KeyCode::Right.into());
+    chat.handle_key_event(KeyCode::Down.into());
+    chat.handle_key_event(KeyCode::Down.into());
+    render_bottom_popup_at_size(&chat, /*width*/ 32, /*height*/ 9);
+    chat.handle_key_event(KeyCode::Enter.into());
+    assert_matches!(rx.try_recv(), Ok(AppEvent::CopySelection { text, label, .. }) if text.as_ref() == directory && label == "Directory");
 }
 
 #[tokio::test]
-async fn slash_copy_status_yields_to_later_turns_and_commands_even_after_refresh() {
-    enum NextTurn {
-        Response,
-        UserTurn,
-        Command,
-        InlineCommand,
-        RejectedInlineCommand,
-        ServiceTier,
-        ShellCommand,
-    }
-    for next in [
-        NextTurn::Response,
-        NextTurn::UserTurn,
-        NextTurn::Command,
-        NextTurn::InlineCommand,
-        NextTurn::RejectedInlineCommand,
-        NextTurn::ServiceTier,
-        NextTurn::ShellCommand,
-    ] {
-        let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(Some("gpt-5.4")).await;
-        chat.local_settings.transcript_mode = crate::transcript_mode::TranscriptMode::Terminal;
-        chat.thread_id = Some(ThreadId::new());
-        complete_turn_with_message(&mut chat, "turn-1", Some("Original reply"));
-        set_chatgpt_auth(&mut chat);
-        chat.dispatch_command(SlashCommand::Status);
-        drain_insert_history(&mut rx);
-        chat.dispatch_command(SlashCommand::Copy);
-        assert!(render_bottom_popup(&chat, /*width*/ 80).contains("1. Whole status"));
-        chat.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        drain_insert_history(&mut rx);
+async fn slash_copy_after_dismissing_status_targets_the_conversation() {
+    let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(Some("gpt-5.4")).await;
+    chat.local_settings.transcript_mode = crate::transcript_mode::TranscriptMode::Terminal;
+    chat.thread_id = Some(ThreadId::new());
+    complete_turn_with_message(&mut chat, "turn-1", Some("Original reply"));
+    chat.dispatch_command(SlashCommand::Status);
+    chat.handle_key_event(KeyCode::Esc.into());
+    drain_insert_history(&mut rx);
 
-        match next {
-            NextTurn::Response => {
-                complete_turn_with_message(&mut chat, "turn-2", Some("Next reply"))
-            }
-            NextTurn::UserTurn => chat.submit_user_message(UserMessage::from("Next question")),
-            NextTurn::Command => chat.dispatch_command(SlashCommand::Pwd),
-            NextTurn::InlineCommand => chat.dispatch_command_with_args(
-                SlashCommand::Rename,
-                "Renamed thread".to_string(),
-                Vec::new(),
-            ),
-            NextTurn::RejectedInlineCommand => {
-                handle_turn_started(&mut chat, "turn-2");
-                chat.dispatch_command_with_args(SlashCommand::Cd, "/tmp".to_string(), Vec::new());
-            }
-            NextTurn::ServiceTier => chat.handle_service_tier_command_dispatch(fast_tier_command()),
-            NextTurn::ShellCommand => chat.submit_user_message(UserMessage::from("!echo hello")),
-        }
-        chat.finish_status_rate_limit_refresh(/*request_id*/ 0, Vec::new());
-        drain_insert_history(&mut rx);
-        chat.dispatch_command(SlashCommand::Copy);
-        chat.handle_key_event(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
-        let expected = if matches!(next, NextTurn::Response) {
-            "Next reply"
-        } else {
-            "Original reply"
-        };
-        assert_eq!(
-            next_copy_selection(&mut rx),
-            (expected.to_string(), "Whole response".to_string())
-        );
-    }
+    chat.dispatch_command(SlashCommand::Copy);
+    chat.handle_key_event(KeyCode::Enter.into());
+    assert_eq!(
+        next_copy_selection(&mut rx),
+        ("Original reply".to_string(), "Whole response".to_string())
+    );
 }
 
 #[tokio::test]
@@ -1991,13 +1971,9 @@ async fn slash_copy_status_yields_to_queued_commands_after_queued_status() {
         queue_composer_text_with_tab(&mut chat, "/status");
         queue_composer_text_with_tab(&mut chat, command);
         complete_turn_with_message(&mut chat, "turn-1", Some("Original reply"));
-        let history = drain_insert_history(&mut rx);
-        assert!(
-            history
-                .iter()
-                .any(|lines| lines_to_single_string(lines).contains("/status"))
-        );
+        drain_insert_history(&mut rx);
         assert!(chat.input_queue.queued_user_messages.is_empty());
+        chat.handle_key_event(KeyEvent::from(KeyCode::Esc));
 
         chat.dispatch_command(SlashCommand::Copy);
         chat.handle_key_event(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
@@ -2113,6 +2089,7 @@ async fn slash_copy_picker_renders_only_whole_responses_as_markdown() {
             text,
             label,
             format,
+            ..
         } = event
         else {
             panic!("expected selected clipboard content, got {event:?}");
@@ -2217,14 +2194,52 @@ async fn slash_copy_picker_remains_available_from_parent_owned_threads() {
 
 #[tokio::test]
 async fn slash_daybreak_offers_an_application_when_unavailable() {
+    assert_daybreak_catalog_and_account_gates("openai").await;
+}
+
+#[tokio::test]
+async fn slash_daybreak_custom_provider_requires_capability() {
+    assert_daybreak_catalog_and_account_gates("proxy").await;
+}
+
+async fn assert_daybreak_catalog_and_account_gates(provider_id: &str) {
     let (mut chat, mut rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.has_chatgpt_account = true;
-    chat.config.model_provider_id = "openai".into();
+    chat.config.model_provider_id = provider_id.into();
+    if provider_id == "proxy" {
+        for capability in [None, Some(false)] {
+            chat.config.model_provider.capabilities =
+                Some(codex_model_provider_info::ModelProviderCapabilities {
+                    cyber_access_programs: capability,
+                    ..Default::default()
+                });
+            chat.config
+                .model_providers
+                .insert(provider_id.into(), chat.config.model_provider.clone());
+            assert!(!chat.daybreak_account_eligible());
+            assert!(chat.daybreak_command_description().is_none());
+        }
+        chat.config.model_provider.capabilities =
+            Some(codex_model_provider_info::ModelProviderCapabilities {
+                cyber_access_programs: Some(true),
+                ..Default::default()
+            });
+    }
+    chat.config
+        .model_providers
+        .insert(provider_id.into(), chat.config.model_provider.clone());
+    // Session updates change the provider ID; eligibility must not use the startup definition.
+    chat.config.model_provider.capabilities = None;
+    assert!(chat.daybreak_account_eligible());
+    chat.config.model_provider_id = "unknown-provider".into();
+    assert!(!chat.daybreak_account_eligible());
+    chat.config.model_provider_id = provider_id.into();
     let mut model = crate::test_support::TEST_MODEL_PRESETS[0].clone();
     model.available_access_programs = Some(codex_protocol::openai_models::ModelAccessPrograms {
+        daybreak_availability: Default::default(),
         cyber: vec![codex_protocol::turn_input::CyberAccessProgram::Standard],
     });
-    chat.model_catalog = std::sync::Arc::new(ModelCatalog::new(vec![model.clone()]));
+    set_test_model_catalog(&mut chat, vec![model.clone()]);
 
     chat.set_daybreak_enabled(/*enabled*/ false);
     chat.bottom_pane
@@ -2245,7 +2260,7 @@ async fn slash_daybreak_offers_an_application_when_unavailable() {
         lines_to_single_string(&cells[0])
     );
 
-    chat.model_catalog = std::sync::Arc::new(ModelCatalog::new(Vec::new()));
+    set_test_model_catalog(&mut chat, Vec::new());
     chat.dispatch_command(SlashCommand::Daybreak);
     let cells = drain_insert_history(&mut rx);
     assert_chatwidget_snapshot!(
@@ -2268,7 +2283,7 @@ async fn slash_daybreak_offers_an_application_when_unavailable() {
         .unwrap()
         .cyber
         .push(codex_protocol::turn_input::CyberAccessProgram::DaybreakBlue);
-    chat.model_catalog = std::sync::Arc::new(ModelCatalog::new(vec![model]));
+    set_test_model_catalog(&mut chat, vec![model]);
     chat.has_chatgpt_account = false;
     chat.status_account_display = Some(StatusAccountDisplay::ApiKey);
     chat.set_feature_enabled(Feature::ApiKeyCyberAccessPrograms, /*enabled*/ true);
@@ -2504,6 +2519,17 @@ async fn slash_keymap_debug_can_inspect_app_shortcuts() {
 }
 
 #[tokio::test]
+async fn slash_rc_arguments_direct_user_to_menu() {
+    let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+
+    submit_composer_text(&mut chat, "/rc stop");
+
+    let [cell]: [_; 1] = drain_insert_history(&mut rx).try_into().expect("one cell");
+    insta::assert_snapshot!(lines_to_single_string(&cell), @"■ Open /rc and choose Disable to turn off remote control.");
+    assert!(op_rx.try_recv().is_err(), "expected no agent turn");
+}
+
+#[tokio::test]
 async fn slash_keymap_invalid_args_show_usage() {
     let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
 
@@ -2526,6 +2552,10 @@ async fn slash_keymap_invalid_args_show_usage() {
 #[tokio::test]
 async fn copy_shortcut_can_be_remapped() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    let ctrl_v_pastes_text = cfg!(windows)
+        || (cfg!(target_os = "linux")
+            && !crate::terminal_capabilities::is_ssh_session()
+            && !crate::terminal_capabilities::is_wsl_session());
     for (code, modifiers) in [
         (KeyCode::Char('v'), KeyModifiers::CONTROL),
         (KeyCode::Char('V'), KeyModifiers::CONTROL),
@@ -2538,8 +2568,8 @@ async fn copy_shortcut_can_be_remapped() {
         let paste = KeyEvent::new(code, modifiers);
         assert_matches!(
             chat.handle_key_event(paste),
-            crate::chatwidget::KeyEventAction::PasteImage { text_fallback }
-                if text_fallback == (cfg!(windows) && modifiers == KeyModifiers::CONTROL)
+            crate::chatwidget::KeyEventAction::PasteImage { text_fallback, .. }
+                if text_fallback == (ctrl_v_pastes_text && modifiers == KeyModifiers::CONTROL)
                     .then_some(code)
         );
         chat.handle_key_event(KeyEvent {
@@ -2555,7 +2585,8 @@ async fn copy_shortcut_can_be_remapped() {
         assert_matches!(
             chat.handle_key_event(shift_insert),
             KeyEventAction::PasteImage {
-                text_fallback: Some(KeyCode::Insert)
+                text_fallback: Some(KeyCode::Insert),
+                ..
             }
         );
         assert_eq!(chat.bottom_pane.composer_text(), "q");
@@ -2971,14 +3002,24 @@ async fn slash_mcp_login_targets_the_active_thread() {
     let thread_id = ThreadId::new();
     chat.thread_id = Some(thread_id);
 
-    submit_composer_text(&mut chat, "/mcp login enterprise");
-
-    assert_matches!(rx.try_recv(), Ok(AppEvent::FollowTranscript));
-    assert_matches!(
-        rx.try_recv(),
-        Ok(AppEvent::StartMcpLogin { name, thread_id: actual_thread_id })
-            if name == "enterprise" && actual_thread_id == thread_id
-    );
+    for (args, expected_name, expected_environment_id) in [
+        ("enterprise", "enterprise", None),
+        ("Team's notes", "Team's notes", None),
+        (
+            "\"Team notes\" --environment env-b",
+            "Team notes",
+            Some("env-b"),
+        ),
+    ] {
+        submit_composer_text(&mut chat, &format!("/mcp login {args}"));
+        assert_matches!(rx.try_recv(), Ok(AppEvent::FollowTranscript));
+        assert_matches!(
+            rx.try_recv(),
+            Ok(AppEvent::StartMcpLogin { name, environment_id, thread_id: actual_thread_id })
+                if name == expected_name && environment_id.as_deref() == expected_environment_id
+                    && actual_thread_id == thread_id
+        );
+    }
     assert!(op_rx.try_recv().is_err(), "expected no core op to be sent");
 }
 
@@ -2995,7 +3036,7 @@ async fn slash_mcp_invalid_args_show_usage() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        rendered.contains("Usage: /mcp [verbose | login <name>]"),
+        rendered.contains("Usage: /mcp [verbose | login <name> [--environment <id>]]"),
         "expected usage message, got: {rendered:?}"
     );
     assert_eq!(recall_latest_after_clearing(&mut chat), "/mcp full");
@@ -3064,32 +3105,15 @@ async fn slash_archive_confirmation_requests_current_thread_archive() {
 
 #[tokio::test]
 async fn slash_delete_confirmation_requests_current_thread_delete() {
-    let endpoint = crate::resolve_remote_addr("ws://127.0.0.1:4500").unwrap();
-    for target in [
-        crate::AppServerTarget::Embedded,
-        crate::AppServerTarget::LocalDaemon {
-            allow_embedded_fallback: true,
-            endpoint: endpoint.clone(),
-        },
-        crate::AppServerTarget::Remote { endpoint },
-    ] {
-        let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
-        chat.remote_connection = crate::status::remote_connection::remote_connection_status_value(
-            &target, /*server_version*/ None,
-        );
-        chat.dispatch_command(SlashCommand::Delete);
-        assert!(chat.bottom_pane.has_active_view());
-        assert_matches!(rx.try_recv(), Err(TryRecvError::Empty));
-        let popup = render_bottom_popup(&chat, /*width*/ 80);
-        if matches!(target, crate::AppServerTarget::Embedded) {
-            assert_chatwidget_snapshot!("slash_delete_confirmation_popup", popup);
-        } else {
-            assert_chatwidget_snapshot!("slash_delete_confirmation_command_center", popup);
-        }
-        chat.handle_key_event(KeyEvent::from(KeyCode::Down));
-        chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
-        assert_matches!(rx.try_recv(), Ok(AppEvent::DeleteCurrentThread));
-    }
+    let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.dispatch_command(SlashCommand::Delete);
+    assert!(chat.bottom_pane.has_active_view());
+    assert_matches!(rx.try_recv(), Err(TryRecvError::Empty));
+    let popup = render_bottom_popup(&chat, /*width*/ 80);
+    assert_chatwidget_snapshot!("slash_delete_confirmation_command_center", popup);
+    chat.handle_key_event(KeyEvent::from(KeyCode::Down));
+    chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
+    assert_matches!(rx.try_recv(), Ok(AppEvent::DeleteCurrentThread));
 }
 
 #[tokio::test]
@@ -3108,6 +3132,41 @@ async fn slash_resume_with_arg_requests_named_session_while_mcp_startup_is_runni
     assert_matches!(
         rx.try_recv(),
         Ok(AppEvent::ResumeSessionByIdOrName(id_or_name)) if id_or_name == "my-saved-thread"
+    );
+    assert_matches!(op_rx.try_recv(), Err(TryRecvError::Empty));
+}
+
+#[tokio::test]
+async fn disabling_pets_hides_the_command_and_blocks_typed_and_queued_aliases() {
+    let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.bottom_pane
+        .set_composer_text("/pe".to_string(), Vec::new(), Vec::new());
+    assert!(render_bottom_popup(&chat, /*width*/ 80).contains("/pets"));
+
+    chat.set_feature_enabled(Feature::Pets, /*enabled*/ false);
+    assert_chatwidget_snapshot!(
+        "slash_pets_disabled",
+        normalize_snapshot_paths(render_bottom_popup(&chat, /*width*/ 80))
+    );
+
+    for input in ["/pets", "/pet chefito"] {
+        chat.bottom_pane
+            .set_composer_text(input.to_string(), Vec::new(), Vec::new());
+        chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(chat.bottom_pane.composer_text(), input);
+        assert!(
+            drain_insert_history(&mut rx)
+                .iter()
+                .any(|lines| lines_to_single_string(lines).contains("Unrecognized command"))
+        );
+    }
+
+    let drain = chat.submit_queued_slash_prompt(UserMessage::from("/pet off").into());
+    assert_matches!(drain, QueueDrain::Continue);
+    assert!(
+        drain_insert_history(&mut rx)
+            .iter()
+            .any(|lines| lines_to_single_string(lines).contains("Unrecognized command '/pet'"))
     );
     assert_matches!(op_rx.try_recv(), Err(TryRecvError::Empty));
 }
@@ -3183,7 +3242,7 @@ async fn slash_pets_in_tmux_shows_notice_and_preserves_draft() {
         .map(|lines| lines_to_single_string(lines))
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(rendered.contains("Pets are disabled in tmux."));
+    assert!(rendered.contains("Pets are unavailable in this tmux pane."));
     assert!(rendered.contains("outside tmux"));
 
     chat.handle_key_event(KeyEvent::from(KeyCode::Esc));
@@ -3202,14 +3261,17 @@ async fn slash_pets_with_arg_on_unsupported_terminal_shows_notice_without_select
     chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
 
     assert!(chat.bottom_pane.has_active_view());
-    assert!(render_bottom_popup(&chat, /*width*/ 80).contains("Pets are disabled in tmux."));
+    assert!(
+        render_bottom_popup(&chat, /*width*/ 80)
+            .contains("Pets are unavailable in this tmux pane.")
+    );
     let cells = drain_insert_history_transcript(&mut rx);
     let rendered = cells
         .iter()
         .map(|lines| lines_to_single_string(lines))
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(rendered.contains("Pets are disabled in tmux."));
+    assert!(rendered.contains("Pets are unavailable in this tmux pane."));
     assert_matches!(rx.try_recv(), Err(TryRecvError::Empty));
     assert_matches!(op_rx.try_recv(), Err(TryRecvError::Empty));
 
@@ -3327,6 +3389,11 @@ async fn slash_pwd_and_cwd_alias_display_current_working_directory_from_composer
     let mut output = Vec::new();
     for (command, side) in [("/pwd", false), ("/cwd", true), ("/pwd x", false)] {
         let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+        if side {
+            chat.current_cwd =
+                PathUri::try_from(LegacyAppPathString::from_string(r"D:\workspace\remote"))
+                    .expect("absolute server path");
+        }
         chat.set_side_conversation_active(side);
         chat.bottom_pane.set_task_running(!side);
         chat.bottom_pane
@@ -3338,7 +3405,7 @@ async fn slash_pwd_and_cwd_alias_display_current_working_directory_from_composer
     }
     insta::assert_snapshot!(output.join(""), @r"
 • Current working directory: /tmp/project
-• Current working directory: /tmp/project
+• Current working directory: D:\workspace\remote
 ■ Usage: /pwd
 ");
 }
@@ -3583,7 +3650,7 @@ async fn user_turn_preserves_flex_without_catalog_support() {
             model.service_tiers.clear();
             model.default_service_tier = None;
         }
-        chat.model_catalog = std::sync::Arc::new(ModelCatalog::new(models));
+        set_test_model_catalog(&mut chat, models);
         chat.set_feature_enabled(Feature::FastMode, fast_mode_enabled);
         chat.set_service_tier(Some(ServiceTier::Flex.request_value().to_string()));
 
@@ -3619,7 +3686,7 @@ async fn model_switch_recomputes_catalog_default_service_tier() {
         .find(|model| model.model == "gpt-5.4")
         .expect("gpt-5.4 test model");
     default_model.default_service_tier = Some(ServiceTier::Fast.request_value().to_string());
-    chat.model_catalog = std::sync::Arc::new(ModelCatalog::new(models));
+    set_test_model_catalog(&mut chat, models);
     chat.refresh_effective_service_tier();
 
     assert_eq!(chat.current_service_tier(), None);
@@ -3828,14 +3895,14 @@ async fn transcript_copy_feedback_stays_in_the_footer_without_history_or_interru
     assert!(operations.try_recv().is_err());
     insta::assert_snapshot!(
         "transcript_copy_success",
-        render_bottom_popup(&chat, /*width*/ 80)
+        normalize_snapshot_paths(render_bottom_popup(&chat, /*width*/ 80))
     );
     chat.show_selection_copy_result(Ok(crate::clipboard_copy::CopyStatus::Unconfirmed));
     assert_eq!(drain_insert_history(&mut events).len(), 0);
     assert!(operations.try_recv().is_err());
     insta::assert_snapshot!(
         "transcript_copy_unconfirmed",
-        render_bottom_popup(&chat, /*width*/ 80)
+        normalize_snapshot_paths(render_bottom_popup(&chat, /*width*/ 80))
     );
     chat.open_warnings(&[Arc::new(history_cell::new_warning_event(
         "selected café".into(),
@@ -3845,7 +3912,7 @@ async fn transcript_copy_feedback_stays_in_the_footer_without_history_or_interru
     assert!(operations.try_recv().is_err());
     insta::assert_snapshot!(
         "transcript_copy_failure",
-        render_bottom_popup(&chat, /*width*/ 80)
+        normalize_snapshot_paths(render_bottom_popup(&chat, /*width*/ 80))
     );
 }
 

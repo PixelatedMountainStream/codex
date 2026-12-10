@@ -28,6 +28,26 @@ impl Host {
     }
 }
 
+/// Interpret numeric host spellings without consulting DNS. System resolvers
+/// also accept shortened, integer, octal and hexadecimal IPv4 forms.
+pub(crate) fn numeric_host_address(host: &str) -> Option<IpAddr> {
+    let host = unscoped_ip_literal(host).unwrap_or(host);
+    if let Ok(ip) = host.parse() {
+        return Some(ip);
+    }
+    if !host.as_bytes().first()?.is_ascii_digit()
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() || matches!(b, b'.' | b'x' | b'X'))
+    {
+        return None;
+    }
+    match UrlHost::parse(host).ok()? {
+        UrlHost::Ipv4(ip) => Some(IpAddr::V4(ip)),
+        _ => None,
+    }
+}
+
 /// Returns true if the host is a loopback hostname or IP literal.
 pub fn is_loopback_host(host: &Host) -> bool {
     let host = host.as_str();
@@ -41,6 +61,12 @@ pub fn is_loopback_host(host: &Host) -> bool {
     false
 }
 
+/// The local-binding exception applies only to localhost and non-public IP literals.
+pub(crate) fn is_local_literal(host: &str) -> bool {
+    let unscoped = unscoped_ip_literal(host).unwrap_or(host);
+    host == "localhost" || unscoped.parse::<IpAddr>().is_ok_and(is_non_public_ip)
+}
+
 /// Matches the destinations in `DEFAULT_NO_PROXY_VALUE`, without resolving DNS.
 pub(crate) fn is_default_proxy_bypass_host(host: &str) -> bool {
     let host = normalize_host(host);
@@ -51,9 +77,21 @@ pub(crate) fn is_default_proxy_bypass_host(host: &str) -> bool {
     }
 }
 
+/// Use the embedded IPv4 destination for restrictions. Grants and routing retain the original IP.
+pub(crate) fn canonical_ip_for_restrictions(ip: IpAddr) -> IpAddr {
+    // RFC 6052's well-known 64:ff9b::/96 prefix embeds IPv4 in the last 32 bits.
+    if let IpAddr::V6(v6) = ip
+        && v6.segments().starts_with(&[0x64, 0xff9b, 0, 0, 0, 0])
+    {
+        let [.., a, b, c, d] = v6.octets();
+        return IpAddr::V4(Ipv4Addr::new(a, b, c, d));
+    }
+    ip.to_canonical()
+}
+
 /// Classifies IP literals excluded from public network destinations; does not resolve DNS.
 pub fn is_non_public_ip(ip: IpAddr) -> bool {
-    match ip {
+    match canonical_ip_for_restrictions(ip) {
         IpAddr::V4(ip) => is_non_public_ipv4(ip),
         IpAddr::V6(ip) => is_non_public_ipv6(ip),
     }
@@ -105,6 +143,10 @@ pub(crate) fn is_private_network_ip(ip: IpAddr) -> bool {
 fn is_non_public_ipv6(ip: Ipv6Addr) -> bool {
     if let Some(v4) = ip.to_ipv4() {
         return is_non_public_ipv4(v4) || ip.is_loopback();
+    }
+    // RFC 8215 reserves 64:ff9b:1::/48 for local use without fixing the IPv4 layout.
+    if ip.segments().starts_with(&[0x64, 0xff9b, 1]) {
+        return true;
     }
     // Treat anything that isn't globally routable as "local" for SSRF prevention. In particular:
     //  - `::1` loopback
@@ -362,6 +404,12 @@ mod tests {
         assert!(is_non_public_ip("::ffff:127.0.0.1".parse().unwrap()));
         assert!(is_non_public_ip("::ffff:10.0.0.1".parse().unwrap()));
         assert!(!is_non_public_ip("::ffff:8.8.8.8".parse().unwrap()));
+
+        assert!(is_non_public_ip("64:ff9b:1::8.8.8.8".parse().unwrap()));
+        assert!(is_non_public_ip(
+            "64:ff9b::169.254.169.254".parse().unwrap()
+        ));
+        assert!(!is_non_public_ip("64:ff9b::8.8.8.8".parse().unwrap()));
 
         assert!(is_non_public_ip("::1".parse().unwrap()));
         assert!(is_non_public_ip("fe80::1".parse().unwrap()));

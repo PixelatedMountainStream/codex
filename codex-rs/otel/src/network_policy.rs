@@ -1,5 +1,6 @@
-//! OTLP SDK transports remain disabled under application destination restrictions.
-//! Export futures are revocable, including HTTP exporters driven from SDK worker threads.
+//! Gate raw OTLP SDK transports and bridge policy-aware HTTP onto a Tokio runtime.
+use crate::headers_helper::HeadersHelper;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use codex_http_client::NetworkPolicy;
@@ -21,18 +22,29 @@ use std::time::Duration;
 #[derive(Debug)]
 pub(crate) struct PolicyExporter<E> {
     pub(crate) exporter: E,
-    pub(crate) policy: NetworkPolicy,
+    // Managed HTTP checks the actual request URL and every redirect in the HTTP client.
+    pub(crate) unsupported_sdk_policy: Option<NetworkPolicy>,
 }
 
-fn denied(error: codex_http_client::NetworkPolicyDenied) -> OTelSdkError {
-    OTelSdkError::InternalFailure(error.to_string())
+impl<E> PolicyExporter<E> {
+    async fn run_export<F: Future<Output = OTelSdkResult>>(
+        &self,
+        export: impl FnOnce() -> F,
+    ) -> OTelSdkResult {
+        let Some(policy) = &self.unsupported_sdk_policy else {
+            return export().await;
+        };
+        let denied = |error: codex_http_client::NetworkPolicyDenied| {
+            OTelSdkError::InternalFailure(error.to_string())
+        };
+        let permit = policy.acquire_for_unsupported_sdk().map_err(denied)?;
+        permit.run(export()).await.map_err(denied)?
+    }
 }
 
 impl<E: SpanExporter> SpanExporter for PolicyExporter<E> {
     async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
-        let permit = self.policy.acquire_for_unsupported_sdk().map_err(denied)?;
-        let export = self.exporter.export(batch);
-        permit.run(export).await.map_err(denied)?
+        self.run_export(|| self.exporter.export(batch)).await
     }
     fn shutdown_with_timeout(&mut self, timeout: Duration) -> OTelSdkResult {
         self.exporter.shutdown_with_timeout(timeout)
@@ -47,9 +59,7 @@ impl<E: SpanExporter> SpanExporter for PolicyExporter<E> {
 
 impl<E: LogExporter> LogExporter for PolicyExporter<E> {
     async fn export(&self, batch: LogBatch<'_>) -> OTelSdkResult {
-        let permit = self.policy.acquire_for_unsupported_sdk().map_err(denied)?;
-        let export = self.exporter.export(batch);
-        permit.run(export).await.map_err(denied)?
+        self.run_export(|| self.exporter.export(batch)).await
     }
     fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
         self.exporter.shutdown_with_timeout(timeout)
@@ -61,9 +71,7 @@ impl<E: LogExporter> LogExporter for PolicyExporter<E> {
 
 impl<E: PushMetricExporter> PushMetricExporter for PolicyExporter<E> {
     async fn export(&self, metrics: &ResourceMetrics) -> OTelSdkResult {
-        let permit = self.policy.acquire_for_unsupported_sdk().map_err(denied)?;
-        let export = self.exporter.export(metrics);
-        permit.run(export).await.map_err(denied)?
+        self.run_export(|| self.exporter.export(metrics)).await
     }
     fn force_flush(&self) -> OTelSdkResult {
         self.exporter.force_flush()
@@ -79,6 +87,7 @@ impl<E: PushMetricExporter> PushMetricExporter for PolicyExporter<E> {
 /// Keeps blocking SDK worker threads from performing uncancellable HTTP I/O.
 #[derive(Debug)]
 pub(crate) struct RuntimeHttpClient {
+    pub(crate) headers_helper: Option<Arc<HeadersHelper>>,
     pub(crate) client: codex_http_client::HttpClient,
     pub(crate) timeout: Duration,
     pub(crate) runtime: tokio::runtime::Handle,
@@ -96,10 +105,16 @@ impl opentelemetry_http::HttpClient for RuntimeHttpClient {
         Box::pin(async move {
             let client = self.client.clone();
             let timeout = self.timeout;
+            let headers_helper = self.headers_helper.clone();
             let mut requests = tokio::task::JoinSet::new();
             requests.spawn_on(
                 async move {
-                    let (parts, body) = request.into_parts();
+                    let (mut parts, body) = request.into_parts();
+                    if let Some(helper) = &headers_helper {
+                        // HeaderMap replaces names case-insensitively. Each export starts
+                        // from the static headers, so removed helper keys do not linger.
+                        parts.headers.extend(helper.headers().await?);
+                    }
                     let response = client
                         .request(parts.method, parts.uri.to_string())
                         .version(parts.version)

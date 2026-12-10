@@ -13,7 +13,8 @@ use codex_protocol::protocol::ThreadHistoryMode;
 use codex_utils_output_truncation::truncate_mcp_tool_result;
 use codex_utils_string::truncate_middle_with_marker;
 
-const PERSISTED_MCP_RESULT_MAX_BYTES: usize = 64 * 1024;
+/// Maximum encoded size of an untruncated MCP result in durable history.
+pub const PERSISTED_MCP_RESULT_MAX_BYTES: usize = 64 * 1024;
 pub(super) const PERSISTED_COMMAND_OUTPUT_MAX_BYTES: usize = 64 * 1024;
 const PERSISTED_COMMAND_OUTPUT_TRUNCATION_MARKER: &str =
     "\n... command output truncated for persistence ...\n";
@@ -29,12 +30,16 @@ pub fn persisted_rollout_item(
         }
         RolloutItem::InterAgentCommunication(_)
         | RolloutItem::InterAgentCommunicationMetadata { .. } => Some(Cow::Borrowed(item)),
-        RolloutItem::EventMsg(ev) => {
-            persisted_event_msg(ev, history_mode).map(|event| match event {
-                Cow::Borrowed(_) => Cow::Borrowed(item),
-                Cow::Owned(event) => Cow::Owned(RolloutItem::EventMsg(event)),
-            })
-        }
+        RolloutItem::EventMsg {
+            event: ev,
+            metadata,
+        } => persisted_event_msg(ev, history_mode).map(|event| match event {
+            Cow::Borrowed(_) => Cow::Borrowed(item),
+            Cow::Owned(event) => Cow::Owned(RolloutItem::EventMsg {
+                event,
+                metadata: metadata.clone(),
+            }),
+        }),
         RolloutItem::RealtimeItem(_) => {
             matches!(history_mode, ThreadHistoryMode::Paginated).then_some(Cow::Borrowed(item))
         }
@@ -45,6 +50,7 @@ pub fn persisted_rollout_item(
         | RolloutItem::WorldState(_)
         | RolloutItem::RetainedContext(_)
         | RolloutItem::SecurityRiskScore(_)
+        | RolloutItem::DynamicToolsUpdated { .. }
         | RolloutItem::SessionMeta(_) => Some(Cow::Borrowed(item)),
     }
 }
@@ -129,6 +135,9 @@ fn persisted_event_msg(
     history_mode: ThreadHistoryMode,
 ) -> Option<Cow<'_, EventMsg>> {
     match ev {
+        EventMsg::RawResponseCompleted(event) => {
+            event.guardian.is_some().then_some(Cow::Borrowed(ev))
+        }
         EventMsg::ItemCompleted(event) => persisted_item_completed_event(ev, event, history_mode),
         EventMsg::TokenCount(_)
         | EventMsg::ThreadGoalUpdated(_)
@@ -183,8 +192,8 @@ fn persisted_event_msg(
         | EventMsg::ModelVerification(_)
         | EventMsg::TurnModerationMetadata(_)
         | EventMsg::AgentReasoningSectionBreak(_)
+        | EventMsg::PrivateSessionEvent(_)
         | EventMsg::RawResponseItem(_)
-        | EventMsg::RawResponseCompleted(_)
         | EventMsg::SessionConfigured(_)
         | EventMsg::EnvironmentConnected(_)
         | EventMsg::EnvironmentDisconnected(_)
@@ -197,6 +206,8 @@ fn persisted_event_msg(
         | EventMsg::RequestUserInput(_)
         | EventMsg::ElicitationRequest(_)
         | EventMsg::ElicitationAbandoned(_)
+        | EventMsg::NetworkApprovalResolved { .. }
+        | EventMsg::PermissionReplyError { .. }
         | EventMsg::ApplyPatchApprovalRequest(_)
         | EventMsg::StreamError(_)
         | EventMsg::PatchApplyBegin(_)
@@ -282,3 +293,7 @@ fn persisted_item_completed_event<'a>(
         },
     }
 }
+
+#[cfg(test)]
+#[path = "policy_tests.rs"]
+mod tests;

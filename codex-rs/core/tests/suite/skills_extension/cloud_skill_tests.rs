@@ -15,7 +15,7 @@ struct FakeCloudSkillProvider {
 }
 
 impl SkillProvider for FakeCloudSkillProvider {
-    fn list(&self, _query: SkillListQuery) -> SkillProviderFuture<'_, SkillCatalog> {
+    fn list<'a>(&'a self, _query: SkillListQuery<'a>) -> SkillProviderFuture<'a, SkillCatalog> {
         Box::pin(async { Ok(self.catalog.clone()) })
     }
 
@@ -123,6 +123,7 @@ text({ names: result.skills.map(skill => skill.name), warnings: result.warnings,
         &mut extensions,
         SkillProviders::new().with_cloud_provider(Arc::new(FakeCloudSkillProvider {
             catalog: SkillCatalog {
+                is_partial: false,
                 entries: [
                     "alpha-visible",
                     "bravo-visible-skill",
@@ -162,10 +163,11 @@ text({ names: result.skills.map(skill => skill.name), warnings: result.warnings,
         })),
         |config: &Config| SkillsExtensionConfig {
             include_instructions: config.include_skill_instructions,
+            catalog_deltas_enabled: config.features.enabled(Feature::SkillCatalogDeltas),
+            omit_descriptions: false,
             max_context_tokens: config.skill_max_context_tokens,
             bundled_skills_enabled: false,
             cloud_skill_enabled: true,
-            shadow_selection_enabled: false,
         },
     );
     let chatgpt_base_url = server.uri();
@@ -464,7 +466,7 @@ text({ names: result.skills.map(skill => skill.name), warnings: result.warnings,
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn production_turn_aliases_discovered_singleton_cloud_root() -> Result<()> {
+async fn production_turn_aliases_discovered_singleton_cloud_locator() -> Result<()> {
     skip_if_no_network!(Ok(()));
 
     const SKILL_ROOT: &str = "skill://plugin_connector_1p_2330815c823c8191941e5dc465bb899f";
@@ -482,6 +484,7 @@ async fn production_turn_aliases_discovered_singleton_cloud_root() -> Result<()>
         &mut extensions,
         SkillProviders::new().with_cloud_provider(Arc::new(FakeCloudSkillProvider {
             catalog: SkillCatalog {
+                is_partial: false,
                 entries: vec![
                     SkillCatalogEntry::new(
                         SkillPackageId(format!("{SKILL_ROOT}/search")),
@@ -504,10 +507,11 @@ async fn production_turn_aliases_discovered_singleton_cloud_root() -> Result<()>
         })),
         |config: &Config| SkillsExtensionConfig {
             include_instructions: config.include_skill_instructions,
+            catalog_deltas_enabled: config.features.enabled(Feature::SkillCatalogDeltas),
+            omit_descriptions: false,
             max_context_tokens: config.skill_max_context_tokens,
             bundled_skills_enabled: false,
             cloud_skill_enabled: true,
-            shadow_selection_enabled: false,
         },
     );
     let chatgpt_base_url = server.uri();
@@ -535,19 +539,12 @@ async fn production_turn_aliases_discovered_singleton_cloud_root() -> Result<()>
     let request = response.single_request();
     let developer_text = request.message_input_texts("developer").join("\n");
     assert!(
-        developer_text.contains(&format!("- `c0` = `{SKILL_ROOT}`")),
-        "model request should include the discovered cloud root: {developer_text}"
-    );
-    assert!(
         developer_text.lines().any(|line| {
             line.starts_with("- demo:search:") && line.ends_with("(cloud package: c0/search)")
         }),
-        "model request should include the aliased cloud skill: {developer_text}"
+        "model request should include the aliased cloud package: {developer_text}"
     );
-    assert!(
-        developer_text.contains("- Root aliases: Pass short package locators directly"),
-        "model request should explain how to read aliased packages: {developer_text}"
-    );
+    assert!(developer_text.contains(&format!("- `c0` = `{SKILL_ROOT}`")));
     let user_text = request.message_input_texts("user").join("\n");
     assert!(
         user_text.contains("<skill>\n<name>demo:search</name>") && user_text.contains(SKILL_BODY),
@@ -580,6 +577,7 @@ async fn cloud_skill_reads_run_in_parallel() -> Result<()> {
         &mut extensions,
         SkillProviders::new().with_cloud_provider(Arc::new(FakeCloudSkillProvider {
             catalog: SkillCatalog {
+                is_partial: false,
                 entries: vec![SkillCatalogEntry::new(
                     SkillPackageId(PACKAGE.to_string()),
                     SkillAuthority::new(SkillSourceKind::Cloud, CODEX_APPS_MCP_SERVER_NAME),
@@ -599,10 +597,11 @@ async fn cloud_skill_reads_run_in_parallel() -> Result<()> {
         })),
         |config: &Config| SkillsExtensionConfig {
             include_instructions: config.include_skill_instructions,
+            catalog_deltas_enabled: config.features.enabled(Feature::SkillCatalogDeltas),
+            omit_descriptions: false,
             max_context_tokens: config.skill_max_context_tokens,
             bundled_skills_enabled: false,
             cloud_skill_enabled: true,
-            shadow_selection_enabled: false,
         },
     );
     let chatgpt_base_url = server.uri();
@@ -689,6 +688,7 @@ async fn cloud_skill_can_read_referenced_resource_without_an_executor() -> Resul
     let responses_server = responses::start_mock_server().await;
     let provider = Arc::new(FakeCloudSkillProvider {
         catalog: SkillCatalog {
+            is_partial: false,
             entries: vec![
                 SkillCatalogEntry::new(
                     SkillPackageId(SKILL_RESOURCE_URI.to_string()),
@@ -721,10 +721,11 @@ async fn cloud_skill_can_read_referenced_resource_without_an_executor() -> Resul
         SkillProviders::new().with_cloud_provider(provider.clone()),
         |config: &Config| SkillsExtensionConfig {
             include_instructions: config.include_skill_instructions,
+            catalog_deltas_enabled: config.features.enabled(Feature::SkillCatalogDeltas),
+            omit_descriptions: false,
             max_context_tokens: config.skill_max_context_tokens,
             bundled_skills_enabled: false,
             cloud_skill_enabled: true,
-            shadow_selection_enabled: false,
         },
     );
     let chatgpt_base_url = responses_server.uri();
@@ -927,14 +928,5 @@ async fn cloud_skill_can_read_referenced_resource_without_an_executor() -> Resul
     assert!(skill_fragments[0].contains(&format!("<name>{SKILL_NAME}</name>")));
     assert!(skill_fragments[0].contains(SKILL_MARKER));
     assert!(skill_fragments[0].contains(SKILL_REFERENCE_URI));
-    // Partial discovery retries on the next turn without an MCP or auth invalidation.
-    assert_eq!(
-        *provider.reads.lock().await,
-        vec![
-            SKILL_MAIN_PROMPT_URI,
-            SKILL_REFERENCE_URI,
-            SKILL_MAIN_PROMPT_URI
-        ]
-    );
     Ok(())
 }

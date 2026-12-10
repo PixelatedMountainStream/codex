@@ -7,6 +7,64 @@ use pretty_assertions::assert_eq;
 use std::cell::Cell;
 
 #[tokio::test]
+async fn exact_ip_restrictions_follow_ipv4_across_mapped_and_nat64_addresses() -> Result<()> {
+    let addresses = ["8.8.8.8", "::ffff:8.8.8.8", "64:ff9b::8.8.8.8"];
+    for rule in addresses {
+        let mut deny = NetworkProxyConfig::default();
+        deny.set_allowed_domains(vec!["*".into()]);
+        let mut review = deny.clone();
+        deny.set_denied_domains(vec![rule.into()]);
+        review.review_domains.push(rule.into());
+
+        for (config, reason) in [
+            (deny, HostBlockReason::Denied),
+            (review, HostBlockReason::NotAllowed),
+        ] {
+            let state = network_proxy_state_for_policy(config);
+            for address in addresses {
+                assert_eq!(
+                    state.host_blocked(address, /*port*/ 443).await?,
+                    HostBlockDecision::Blocked(reason),
+                    "{rule} must restrict the literal {address}"
+                );
+                assert!(
+                    state
+                        .resolved_target_blocked(
+                            "allowed.example",
+                            address.parse()?,
+                            HostAuthorization::RequireAllowlist,
+                        )
+                        .await?,
+                    "{rule} must restrict an allowed hostname resolving to {address}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn ipv4_and_nat64_require_separate_explicit_grants() -> Result<()> {
+    let ipv4 = "8.8.8.8";
+    let nat64 = "64:ff9b::808:808";
+    for (grant, other) in [(ipv4, nat64), (nat64, ipv4)] {
+        let mut config = NetworkProxyConfig::default();
+        config.set_allowed_domains(vec![grant.into()]);
+        let state = network_proxy_state_for_policy(config);
+        assert_eq!(
+            state.host_blocked(grant, /*port*/ 443).await?,
+            HostBlockDecision::Allowed
+        );
+        assert_eq!(
+            state.host_blocked(other, /*port*/ 443).await?,
+            HostBlockDecision::Blocked(HostBlockReason::NotAllowed),
+            "{grant} must not grant access to {other}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn unapproved_hosts_do_not_trigger_dns() {
     for allowed in [vec![], vec!["allowed.example".to_string()]] {
         let mut config = NetworkProxyConfig::default();
@@ -51,7 +109,7 @@ async fn unapproved_hosts_do_not_trigger_dns() {
 }
 
 #[tokio::test]
-async fn local_and_remote_approvals_recheck_dns_after_the_decider() -> Result<()> {
+async fn local_and_remote_approvals_preserve_review_precedence_and_recheck_dns() -> Result<()> {
     use crate::NetworkDecision;
     use crate::NetworkDecisionSource;
     use crate::NetworkPolicyDecider;
@@ -61,28 +119,38 @@ async fn local_and_remote_approvals_recheck_dns_after_the_decider() -> Result<()
     use crate::NetworkProxy;
     use crate::network_policy::evaluate_host_policy;
     use std::sync::Arc;
-    use std::sync::atomic::AtomicUsize;
-    use std::sync::atomic::Ordering;
+    use std::sync::Mutex;
 
     for remote in [false, true] {
-        let calls = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::new(Mutex::new(Vec::new()));
         let decider_calls = Arc::clone(&calls);
-        let decider: Arc<dyn NetworkPolicyDecider> = Arc::new(move |_request| {
-            decider_calls.fetch_add(1, Ordering::SeqCst);
-            async { NetworkDecision::Allow }
-        });
+        let decider: Arc<dyn NetworkPolicyDecider> =
+            Arc::new(move |request: NetworkPolicyRequest| {
+                decider_calls.lock().unwrap().push(request.host);
+                async { NetworkDecision::Allow }
+            });
         // Explicit controller false must survive an executor allowing local binding.
-        let config = NetworkProxyConfig {
+        let mut config = NetworkProxyConfig {
             allow_local_binding: Some(false),
+            review_domains: vec![
+                "8.8.8.8".to_string(),
+                "9.9.9.9".to_string(),
+                "host.review.invalid".to_string(),
+            ],
             ..NetworkProxyConfig::default()
         };
+        config.set_allowed_domains(vec![
+            "8.8.8.8".to_string(),
+            "1.1.1.1".to_string(),
+            "9.9.9.9".to_string(),
+            "**.review.invalid".to_string(),
+        ]);
+        config.set_denied_domains(vec!["9.9.9.9".to_string()]);
         let state = Arc::new(network_proxy_state_for_policy(config));
         let proxy = NetworkProxy::builder()
             .state(Arc::clone(&state))
-            .managed_by_codex(/*managed_by_codex*/ false)
             .policy_decider_arc(Arc::clone(&decider))
-            .build()
-            .await?;
+            .build_for_executor()?;
         let scoped = proxy.for_execution(
             "remote",
             "execution",
@@ -93,7 +161,14 @@ async fn local_and_remote_approvals_recheck_dns_after_the_decider() -> Result<()
         let remote_decider = scoped
             .remote_policy_decider(/*allow_local_binding*/ true)
             .unwrap();
-        for host in ["does-not-resolve.invalid", "8.8.8.8"] {
+        for host in [
+            "does-not-resolve.invalid",
+            "8.8.8.8",
+            "host.review.invalid",
+            "ordinary.review.invalid",
+            "1.1.1.1",
+            "9.9.9.9",
+        ] {
             let request = NetworkPolicyRequest::new(NetworkPolicyRequestArgs {
                 protocol: NetworkProtocol::HttpsConnect,
                 host: host.to_string(),
@@ -114,15 +189,20 @@ async fn local_and_remote_approvals_recheck_dns_after_the_decider() -> Result<()
                     HostBlockReason::NotAllowedLocal.as_str(),
                     NetworkDecisionSource::BaselinePolicy,
                 )
+            } else if host == "9.9.9.9" {
+                NetworkDecision::deny_with_source(
+                    HostBlockReason::Denied.as_str(),
+                    NetworkDecisionSource::BaselinePolicy,
+                )
             } else {
                 NetworkDecision::Allow
             };
             assert_eq!(decision, expected);
         }
         assert_eq!(
-            calls.load(Ordering::SeqCst),
-            2,
-            "domain review precedes DNS"
+            *calls.lock().unwrap(),
+            vec!["does-not-resolve.invalid", "8.8.8.8", "host.review.invalid"],
+            "review selectors precede exact and wildcard allows; ordinary allows and denies skip the decider"
         );
     }
     Ok(())
