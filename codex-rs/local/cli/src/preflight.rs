@@ -84,7 +84,9 @@ pub(crate) fn uses_model(args: &[OsString]) -> bool {
     while let Some(a) = it.next() {
         match a.as_ref() {
             "--" => return true,
-            "-h" | "--help" | "-V" | "--version" => return false,
+            "-h" | "--help" | "-V" | "--version" | "--codex-run-as-sandbox-launcher" => {
+                return false;
+            }
             f if VALUE_FLAGS.contains(&f) => {
                 it.next();
             }
@@ -192,6 +194,11 @@ mod tests {
 
     fn a(v: &[&str]) -> Vec<OsString> {
         v.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn sandbox_launcher_does_not_use_model() {
+        assert!(!uses_model(&a(&["x", "--codex-run-as-sandbox-launcher"])));
     }
 
     #[test]
