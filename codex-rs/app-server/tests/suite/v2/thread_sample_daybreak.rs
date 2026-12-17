@@ -6,6 +6,8 @@ use codex_app_server_protocol::CyberAccessProgram;
 use codex_app_server_protocol::CyberAccessProgram::DaybreakBlue;
 use codex_app_server_protocol::CyberAccessProgram::DaybreakRed;
 use codex_app_server_protocol::CyberAccessProgram::Standard;
+use codex_app_server_protocol::ExperimentalFeatureEnablementSetParams;
+use codex_app_server_protocol::ExperimentalFeatureEnablementSetResponse;
 use core_test_support::skip_if_no_network;
 use pretty_assertions::assert_eq;
 use test_case::test_case;
@@ -147,6 +149,69 @@ fn assert_programs(mock: &responses::ResponseMock, expected: &[Option<&str>]) {
     }
 }
 
+#[test_case(true, None; "model discovery changed after startup")]
+#[test_case(false, Some(SAMPLE_MODEL); "prediction uses a different model")]
+#[tokio::test]
+async fn composer_prediction_succeeds_after_completed_standard_turn(
+    change_discovery: bool,
+    prediction_model: Option<&str>,
+) -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = responses::start_sse_server().await;
+    let mock = responses::mount_sse_sequence(
+        &server,
+        vec![
+            responses::sse(events()),
+            responses::sse(vec![
+                responses::ev_assistant_message("msg", "Tell me more"),
+                responses::ev_completed("prediction"),
+            ]),
+        ],
+    )
+    .await;
+    let home = TempDir::new()?;
+    let mut app = app(&home, &server.uri()).await?;
+
+    // Desktop can change discovery after the server creates its startup model catalog.
+    if change_discovery {
+        let feature = Feature::ApiKeyModelDiscovery;
+        let enabled = !feature.default_enabled();
+        let id = app
+            .send_experimental_feature_enablement_set_request(
+                ExperimentalFeatureEnablementSetParams {
+                    enablement: [(feature.key().to_owned(), enabled)].into(),
+                },
+            )
+            .await?;
+        let applied: ExperimentalFeatureEnablementSetResponse =
+            timeout(WAIT, app.read_response(id)).await??;
+        assert_eq!(applied.enablement[feature.key()], enabled);
+    }
+
+    let thread = parent(
+        &mut app,
+        json!({"historyMode": ThreadHistoryMode::Paginated}),
+    )
+    .await?;
+    let mut params = source(&mut app, &thread, Some(Standard)).await?;
+    if let Some(model) = prediction_model {
+        params["model"] = json!(model);
+    }
+    let result = sample(&mut app, params).await?;
+    assert_eq!(result.text.as_deref(), Some("Tell me more"));
+
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 2);
+    let source_body = requests[0].body_json();
+    assert_program(&source_body, Some("standard"));
+    assert_eq!(source_body["model"], json!("gpt-5.4"));
+    assert_eq!(
+        requests[1].body_json()["model"],
+        json!(prediction_model.unwrap_or("gpt-5.4"))
+    );
+    Ok(())
+}
+
 #[test_case(ThreadHistoryMode::Legacy)]
 #[test_case(ThreadHistoryMode::Paginated)]
 #[tokio::test]
@@ -231,8 +296,9 @@ async fn websocket_in_progress_source_and_prediction_selections(
         let index = server.connections().len();
         let release = server.gate_response_event(&parent_done);
         let id = parent(&mut app, json!({"historyMode":mode})).await?;
-        let mut params = begin_source(&mut app, &id, program).await?;
         // Request 0 prewarms the parent. Hold request 1 until the prediction completes.
+        timeout(WAIT, server.wait_for_request(index, /*request_index*/ 0)).await?;
+        let mut params = begin_source(&mut app, &id, program).await?;
         let parent = timeout(WAIT, server.wait_for_request(index, /*request_index*/ 1))
             .await?
             .body_json();
