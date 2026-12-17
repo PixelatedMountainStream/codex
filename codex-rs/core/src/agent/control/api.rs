@@ -26,6 +26,7 @@ use codex_protocol::ThreadId;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result;
 use codex_protocol::protocol::MultiAgentVersion;
+use codex_protocol::protocol::Op;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::TokenUsage;
 use codex_rollout_trace::ThreadTraceContext;
@@ -33,6 +34,10 @@ use futures::future::BoxFuture;
 use std::collections::HashSet;
 
 impl AgentControl for LocalAgentControl {
+    fn native_rollout_budget(&self) -> Option<std::sync::Arc<crate::RolloutBudget>> {
+        Some(std::sync::Arc::clone(&self.runtime.rollout_budget))
+    }
+
     fn identity(&self) -> SessionId {
         self.session_id()
     }
@@ -69,7 +74,11 @@ impl AgentControl for LocalAgentControl {
             } = request;
             let input = match input {
                 AgentInput::UserInput(input) => SpawnInitialInput::UserInput(input),
-                AgentInput::Message { message, mode } => {
+                AgentInput::Message {
+                    message,
+                    mode,
+                    source_tool_call_id,
+                } => {
                     if mode != MessageDeliveryMode::TriggerTurn {
                         return Err(CodexErr::InvalidRequest(
                             "spawn input must start the child turn".to_string(),
@@ -89,7 +98,11 @@ impl AgentControl for LocalAgentControl {
                         })?;
                     SpawnInitialInput::InterAgentCommunication(
                         message.into_communication(author, recipient, mode),
-                        AgentCommunicationContext::new(AgentCommunicationKind::Spawn, caller),
+                        AgentCommunicationContext {
+                            kind: AgentCommunicationKind::Spawn,
+                            sender_thread_id: caller,
+                            source_tool_call_id,
+                        },
                     )
                 }
             };
@@ -119,7 +132,11 @@ impl AgentControl for LocalAgentControl {
                     let submission_id = self.send_input(target, input, start_options).await?;
                     (receiver.unwrap_or_default(), submission_id)
                 }
-                AgentInput::Message { message, mode } => {
+                AgentInput::Message {
+                    message,
+                    mode,
+                    source_tool_call_id,
+                } => {
                     let receiver = self.runtime.ensure_agent_known(target)?;
                     let author = self
                         .runtime
@@ -138,11 +155,12 @@ impl AgentControl for LocalAgentControl {
                             "target agent is missing an agent_path".to_string(),
                         )
                     })?;
+                    let communication = message.into_communication(author, receiver_path, mode);
                     // Cold-restored children still reload lazily on any message. Only
                     // locally evicted recipients can retain mail without reloading.
                     // Loaded recipients go straight to delivery, which rejects sends
                     // racing an in-progress eviction when it acquires the residency pin.
-                    let _residency_pin = if mode == MessageDeliveryMode::TriggerTurn
+                    let _residency_pin = if communication.trigger_turn
                         || (self.runtime.upgrade()?.get_thread(target).await.is_err()
                             && self.runtime.registry.evicted_environments(target).is_none())
                     {
@@ -151,10 +169,18 @@ impl AgentControl for LocalAgentControl {
                     } else {
                         None
                     };
-                    let communication = message.into_communication(author, receiver_path, mode);
+                    if !communication.trigger_turn {
+                        start_options.parent_turn_id = None;
+                    }
                     let kind = match mode {
-                        MessageDeliveryMode::QueueOnly => {
-                            start_options.parent_turn_id = None;
+                        MessageDeliveryMode::WakeWorker
+                            if communication.author.as_str().rsplit_once('/').is_some_and(
+                                |(parent, _)| parent == communication.recipient.as_str(),
+                            ) =>
+                        {
+                            AgentCommunicationKind::ParentMessage
+                        }
+                        MessageDeliveryMode::QueueOnly | MessageDeliveryMode::WakeWorker => {
                             AgentCommunicationKind::Message
                         }
                         MessageDeliveryMode::TriggerTurn => AgentCommunicationKind::Followup,
@@ -163,7 +189,11 @@ impl AgentControl for LocalAgentControl {
                         .send_inter_agent_communication(
                             target,
                             communication,
-                            AgentCommunicationContext::new(kind, caller),
+                            AgentCommunicationContext {
+                                kind,
+                                sender_thread_id: caller,
+                                source_tool_call_id,
+                            },
                             start_options,
                         )
                         .await?;
@@ -178,11 +208,8 @@ impl AgentControl for LocalAgentControl {
         })
     }
 
-    fn take_mailbox(
-        &self,
-        agent: ThreadId,
-    ) -> Vec<codex_protocol::protocol::InterAgentCommunication> {
-        self.runtime.mailboxes.take(agent)
+    fn take_mailbox(&self, agent: ThreadId) -> Vec<crate::PendingAgentMessage> {
+        self.runtime.mailboxes.take(agent, |_| true)
     }
 
     fn watch_mailbox(&self, agent: ThreadId) -> tokio::sync::watch::Receiver<bool> {
@@ -210,10 +237,12 @@ impl AgentControl for LocalAgentControl {
             match version {
                 MultiAgentVersion::Disabled | MultiAgentVersion::V1 => {
                     let snapshot = self.inspect_agent(target).await?;
-                    self.interrupt_agent(target).await?;
+                    self.interrupt_agent(target, Op::Interrupt).await?;
                     Ok(snapshot)
                 }
-                MultiAgentVersion::V2 => self.interrupt_spawned_agent(caller, target).await,
+                MultiAgentVersion::V2 | MultiAgentVersion::V3 => {
+                    self.interrupt_spawned_agent(caller, target, version).await
+                }
             }
         })
     }
@@ -285,16 +314,21 @@ impl AgentControl for LocalAgentControl {
         self.execution_guard(version, source)
     }
 
-    fn record_usage(&self, usage: TokenUsage) -> BoxFuture<'_, Result<()>> {
-        Box::pin(async move { self.record_rollout_budget_usage(&usage) })
+    fn record_usage(
+        &self,
+        usage: Option<TokenUsage>,
+        hook_units: f64,
+    ) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move { self.record_rollout_budget_usage(usage.as_ref(), hook_units) })
     }
 
     fn turn_finished<'a>(
         &'a self,
         outcome: AgentTurnOutcome,
+        version: MultiAgentVersion,
         trace: &'a ThreadTraceContext,
     ) -> BoxFuture<'a, ()> {
-        Box::pin(self.notify_parent_of_terminal_turn(outcome, trace))
+        Box::pin(self.notify_parent_of_terminal_turn(outcome, version, trace))
     }
 
     fn service_tier(&self) -> Option<String> {

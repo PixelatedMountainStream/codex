@@ -93,6 +93,11 @@ def create_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--fast-compression",
+        action="store_true",
+        help="Use level 1 for gzip and zstd tar archives consumed by smoke tests.",
+    )
+    parser.add_argument(
         "--force",
         action="store_true",
         help="Replace an existing package directory or archive output.",
@@ -139,6 +144,11 @@ def create_parser() -> argparse.ArgumentParser:
             "Optional prebuilt codex-code-mode-host executable. If omitted, "
             "the host is built with Cargo."
         ),
+    )
+    parser.add_argument(
+        "--exec-server-bin",
+        type=Path,
+        help="Optional prebuilt codex-exec-server executable. If omitted, build it with Cargo.",
     )
     parser.add_argument(
         "--bwrap-bin",
@@ -210,6 +220,11 @@ def assemble_package(args: argparse.Namespace) -> Path:
             "prebuilt code-mode host executable",
             "--code-mode-host-bin",
         ),
+        exec_server_bin=resolve_optional_input_path(
+            args.exec_server_bin,
+            "prebuilt executor executable",
+            "--exec-server-bin",
+        ),
         bwrap_bin=resolve_optional_input_path(
             args.bwrap_bin,
             "prebuilt Linux bwrap executable",
@@ -229,6 +244,7 @@ def assemble_package(args: argparse.Namespace) -> Path:
     inputs = PackageInputs(
         entrypoint_bin=source_outputs.entrypoint_bin,
         code_mode_host_bin=source_outputs.code_mode_host_bin,
+        exec_server_bin=source_outputs.exec_server_bin,
         rg_bin=resolve_rg_bin(spec, args.rg_bin),
         bwrap_bin=source_outputs.bwrap_bin,
         codex_command_runner_bin=source_outputs.codex_command_runner_bin,
@@ -239,6 +255,7 @@ def assemble_package(args: argparse.Namespace) -> Path:
     for filename, prebuilt in (
         (variant.entrypoint_name(spec), args.entrypoint_bin),
         (f"codex-code-mode-host{spec.exe_suffix}", args.code_mode_host_bin),
+        (f"codex-exec-server{spec.exe_suffix}", args.exec_server_bin),
     ):
         if args.strip == "all" or (
             args.strip == "auto"
@@ -253,7 +270,12 @@ def assemble_package(args: argparse.Namespace) -> Path:
 def archive_package(package_dir: Path, args: argparse.Namespace) -> None:
     for archive_output in args.archive_output:
         archive_path = archive_output.resolve()
-        write_archive(package_dir, archive_path, force=args.force)
+        write_archive(
+            package_dir,
+            archive_path,
+            force=args.force,
+            fast_compression=args.fast_compression,
+        )
         print(f"Built Codex package archive at {archive_path}")
 
     print(f"Built Codex package directory at {package_dir}")

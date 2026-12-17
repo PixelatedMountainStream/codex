@@ -15,6 +15,8 @@ on:
       - "rust-v*.*.*"
 
 env:
+  CODEX_BAZEL_GCS_BUCKET: ${{ secrets.CODEX_BAZEL_GCS_BUCKET }}
+  CODEX_BAZEL_GCS_WORKLOAD_IDENTITY_PROVIDER: ${{ secrets.CODEX_BAZEL_GCS_WORKLOAD_IDENTITY_PROVIDER }}
   CODEX_REPO_ROOT: ${{ github.workspace }}
 
 # The launcher uses this per-tag group as the migration boundary. Keep shared
@@ -25,12 +27,18 @@ concurrency:
 
 jobs:
   tag-check:
+    outputs:
+      build-systems: >-
+        ${{ github.repository == 'openai/codex' && github.ref_protected &&
+            vars.CODEX_BAZEL_RELEASES == 'true' &&
+            secrets.CODEX_BAZEL_GCS_BUCKET != '' && secrets.CODEX_BAZEL_GCS_WORKLOAD_IDENTITY_PROVIDER != '' &&
+            '["cargo","bazel"]' || '["cargo"]' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@e081816240890017053eacbb1bdf337761dc5582 # 1.95.0
+      - uses: dtolnay/rust-toolchain@d124f86f28ff42855784ff3319f48ac182c248f8 # 1.99.1
       - name: Validate tag matches Cargo.toml version
         shell: bash
         run: |
@@ -59,8 +67,6 @@ jobs:
   build:
     needs: tag-check
     name: Build - ${{ matrix.runner }} - ${{ matrix.target }} - ${{ matrix.bundle }} - ${{ matrix.build-system }}
-    # Parallel Bazel artifacts are advisory while Cargo remains the release path.
-    continue-on-error: ${{ matrix.build-system == 'bazel' }}
     runs-on: ${{ matrix.runner }}
     environment:
       name: bazel
@@ -84,7 +90,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        build-system: [cargo, bazel]
+        build-system: ${{ fromJSON(needs.tag-check.outputs.build-systems) }}
         target:
           - aarch64-apple-darwin
           - x86_64-apple-darwin
@@ -96,50 +102,51 @@ jobs:
             target: aarch64-apple-darwin
             bundle: primary
             artifact_name: aarch64-apple-darwin
-            binaries: "codex codex-code-mode-host codex-responses-api-proxy"
+            binaries: "codex codex-code-mode-host codex-exec-server codex-responses-api-proxy"
             build_dmg: "true"
           - runner: macos-15-xlarge
             target: aarch64-apple-darwin
             bundle: app-server
             artifact_name: aarch64-apple-darwin-app-server
-            binaries: "codex-app-server codex-code-mode-host"
+            binaries: "codex-app-server codex-code-mode-host codex-exec-server"
             build_dmg: "false"
           - runner: macos-15-xlarge
             target: x86_64-apple-darwin
             bundle: primary
             artifact_name: x86_64-apple-darwin
-            binaries: "codex codex-code-mode-host codex-responses-api-proxy"
+            binaries: "codex codex-code-mode-host codex-exec-server codex-responses-api-proxy"
             build_dmg: "true"
           - runner: macos-15-xlarge
             target: x86_64-apple-darwin
             bundle: app-server
             artifact_name: x86_64-apple-darwin-app-server
-            binaries: "codex-app-server codex-code-mode-host"
+            binaries: "codex-app-server codex-code-mode-host codex-exec-server"
             build_dmg: "false"
-          # Release artifacts intentionally ship MUSL-linked Linux binaries.
-          - runner: ${{ github.event.repository.name }}-linux-x64-xl
+          # Pin the toolchain and static musl packages to the pre-amd64v3 image.
+          # Both bundles must run on x86-64 machines without AVX or BMI2.
+          - runner: ubuntu-24.04
             target: x86_64-unknown-linux-musl
             bundle: primary
             artifact_name: x86_64-unknown-linux-musl
-            binaries: "codex codex-code-mode-host codex-responses-api-proxy bwrap"
+            binaries: "codex codex-code-mode-host codex-exec-server codex-responses-api-proxy bwrap"
             build_dmg: "false"
-          - runner: ${{ github.event.repository.name }}-linux-x64-xl
+          - runner: ubuntu-24.04
             target: x86_64-unknown-linux-musl
             bundle: app-server
             artifact_name: x86_64-unknown-linux-musl-app-server
-            binaries: "codex-app-server codex-code-mode-host"
+            binaries: "codex-app-server codex-code-mode-host codex-exec-server"
             build_dmg: "false"
           - runner: ${{ github.event.repository.name }}-linux-arm64
             target: aarch64-unknown-linux-musl
             bundle: primary
             artifact_name: aarch64-unknown-linux-musl
-            binaries: "codex codex-code-mode-host codex-responses-api-proxy bwrap"
+            binaries: "codex codex-code-mode-host codex-exec-server codex-responses-api-proxy bwrap"
             build_dmg: "false"
           - runner: ${{ github.event.repository.name }}-linux-arm64
             target: aarch64-unknown-linux-musl
             bundle: app-server
             artifact_name: aarch64-unknown-linux-musl-app-server
-            binaries: "codex-app-server codex-code-mode-host"
+            binaries: "codex-app-server codex-code-mode-host codex-exec-server"
             build_dmg: "false"
 
     steps:
@@ -183,7 +190,7 @@ jobs:
           sudo apt-get update -y
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends binutils pkg-config libcap-dev
       - name: Set up Rust toolchain
-        uses: dtolnay/rust-toolchain@e081816240890017053eacbb1bdf337761dc5582 # 1.95.0
+        uses: dtolnay/rust-toolchain@d124f86f28ff42855784ff3319f48ac182c248f8 # 1.99.1
         with:
           targets: ${{ matrix.build-system == 'cargo' && matrix.target || '' }}
 
@@ -209,6 +216,7 @@ jobs:
         name: Install musl build tools
         env:
           TARGET: ${{ matrix.target }}
+          CODEX_MUSL_RELEASE_LINK_FLAGS: "1"
         run: bash "${GITHUB_WORKSPACE}/.github/scripts/install-musl-build-tools.sh"
 
       - if: ${{ matrix.build-system == 'cargo' && contains(matrix.target, 'linux') }}
@@ -227,6 +235,11 @@ jobs:
         uses: ./.github/actions/setup-rusty-v8
         with:
           target: ${{ matrix.target }}
+
+      - name: Stage rusty_v8 without native submodules
+        if: ${{ matrix.build-system == 'cargo' && runner.os == 'macOS' }}
+        shell: bash
+        run: python3 "${GITHUB_WORKSPACE}/.github/scripts/prebuilt_v8_source.py"
 
       - if: ${{ matrix.build-system == 'cargo' && contains(matrix.target, 'linux') }}
         name: Build bwrap and export digest
@@ -253,6 +266,8 @@ jobs:
       - name: Cargo build
         if: ${{ matrix.build-system == 'cargo' }}
         shell: bash
+        env:
+          CODEX_BUNDLED_STATSIG_CLIENT_KEY: ${{ vars.CODEX_STATSIG_CLIENT_KEY }}
         run: |
           target="${{ matrix.target }}"
           build_args=()
@@ -268,8 +283,8 @@ jobs:
           export STABLE_GIT_COMMIT
           cargo build --target "$target" --release --timings "${build_args[@]}"
 
-      - name: Prepare Bazel release build
-        if: ${{ matrix.build-system == 'bazel' }}
+      - name: Prepare Bazel for release binaries or Linux voice
+        if: matrix.build-system == 'bazel' || (matrix.bundle == 'primary' && contains(matrix.target, 'linux'))
         uses: ./.github/actions/prepare-bazel-ci
         with:
           target: ${{ matrix.target }}
@@ -279,7 +294,7 @@ jobs:
         if: ${{ matrix.build-system == 'bazel' }}
         uses: ./.github/actions/build-bazel-release
         env:
-          BUILDBUDDY_API_KEY: ${{ secrets.BUILDBUDDY_API_KEY }}
+          CODEX_BUNDLED_STATSIG_CLIENT_KEY: ${{ vars.CODEX_STATSIG_CLIENT_KEY }}
         with:
           target: ${{ matrix.target }}
           bundle: ${{ matrix.bundle }}
@@ -304,6 +319,27 @@ jobs:
             --archive-dir "symbols-dist/${{ matrix.artifact_name }}" \
             --binaries "${binaries[*]}"
 
+      - name: Check x86-64 CLI startup without AVX or BMI2
+        if: matrix.target == 'x86_64-unknown-linux-musl' && matrix.bundle == 'primary'
+        shell: bash
+        run: |
+          sudo apt-get install -y --no-install-recommends qemu-user
+          cd target/x86_64-unknown-linux-musl/release
+          for cpu in Nehalem SandyBridge; do
+            echo "Checking codex exec on $cpu"
+            CODEX_HOME="$(mktemp -d "$HOME/codex-smoke.XXXXXX")"
+            export CODEX_HOME
+            # --version skips OpenSSL initialization. Reach the offline auth check.
+            status=0
+            timeout 60 qemu-x86_64 -cpu "$cpu" ./codex exec --skip-git-repo-check smoke </dev/null 2>&1 |
+              tee "$CODEX_HOME/exec.log" || status=$?
+            if [[ "$status" != 1 ]]; then
+              echo "Unexpected codex exec exit status on $cpu: $status" >&2
+              exit 1
+            fi
+            grep -q 'Not logged in' "$CODEX_HOME/exec.log"
+          done
+
       - name: Suffix Bazel artifact filenames
         if: ${{ matrix.build-system == 'bazel' }}
         shell: bash
@@ -322,12 +358,6 @@ jobs:
           path: codex-rs/symbols-dist/${{ matrix.artifact_name }}/*
           if-no-files-found: error
 
-      - name: Set up Bazel for Linux voice
-        if: ${{ matrix.bundle == 'primary' && contains(matrix.target, 'linux') }}
-        uses: bazel-contrib/setup-bazel@c5acdfb288317d0b5c0bbd7a396a3dc868bb0f86 # 0.19.0
-        with:
-          bazelisk-version: 1.28.1
-
       - name: Build Linux voice runtime
         if: ${{ matrix.bundle == 'primary' && contains(matrix.target, 'linux') }}
         shell: bash
@@ -342,7 +372,8 @@ jobs:
             x86_64-unknown-linux-gnu) prefix=linux_x86_64 ;;
             *) exit 1 ;;
           esac
-          bazel build --config=release //codex-rs/voice-host:codex-voice-host //third_party/voice:native_runtime
+          python3 .github/scripts/run_bazel.py build --config=release \
+            //codex-rs/voice-host:codex-voice-host //third_party/voice:native_runtime
           source="bazel-bin/third_party/voice/native_runtime_${prefix}"
           output="${RUNNER_TEMP}/signed-voice/${APP_TARGET}"
           mkdir -p "$output"
@@ -402,9 +433,9 @@ jobs:
           mkdir -p "$dest"
 
           for binary in ${{ matrix.binaries }}; do
-            # Both variants package the host, but only the primary bundle publishes
+            # Both variants package the host and executor; only the primary publishes
             # standalone binary archives to avoid duplicate release asset names.
-            if [[ "${{ matrix.bundle }}" == "app-server" && "$binary" == "codex-code-mode-host" ]]; then
+            if [[ "${{ matrix.bundle }}" == "app-server" && ( "$binary" == "codex-code-mode-host" || "$binary" == "codex-exec-server" ) ]]; then
               continue
             fi
             cp "target/${{ matrix.target }}/release/${binary}" "$dest/${binary}-${{ matrix.target }}"
@@ -446,6 +477,12 @@ jobs:
           artifacts-dir: ${{ github.workspace }}/codex-rs/dist/${{ matrix.target }}
           binaries: codex-package-${{ matrix.target }}.tar.gz codex-package-${{ matrix.target }}.tar.zst
 
+      - name: Set up Python release tools
+        if: ${{ matrix.build-system == 'cargo' && matrix.bundle == 'primary' && runner.os != 'macOS' }}
+        uses: ./.github/actions/setup-python-release-tools
+        with:
+          group: runtime
+
       - name: Build Python runtime wheel
         if: ${{ matrix.build-system == 'cargo' && matrix.bundle == 'primary' && runner.os != 'macOS' }}
         shell: bash
@@ -470,11 +507,6 @@ jobs:
               exit 1
               ;;
           esac
-
-          python3 -m venv "${RUNNER_TEMP}/python-runtime-build-venv"
-          # Do not install into the runner's system Python; macOS runners mark
-          # the Homebrew Python as externally managed under PEP 668.
-          "${RUNNER_TEMP}/python-runtime-build-venv/bin/python" -m pip install build
 
           # Keep the existing manylinux_2_17 wheel compatible with older glibc.
           # GNU voice libraries belong in the signed release package archives,
@@ -504,7 +536,8 @@ jobs:
             --platform-tag "$platform_tag"
           )
           python3 "${stage_runtime_args[@]}"
-          "${RUNNER_TEMP}/python-runtime-build-venv/bin/python" -m build --wheel --outdir "$wheel_dir" "$stage_dir"
+          uv build --offline --no-build-isolation --no-create-gitignore \
+            --python "${RUNNER_TEMP}/python-runtime-build-venv" --wheel --out-dir "$wheel_dir" "$stage_dir"
 
       - name: Upload Python runtime wheel
         if: ${{ matrix.build-system == 'cargo' && matrix.bundle == 'primary' && runner.os != 'macOS' }}
@@ -575,9 +608,13 @@ jobs:
     needs: tag-check
     name: Build voice runtime - ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
+    environment:
+      name: bazel
+      deployment: false
     timeout-minutes: 120
     permissions:
       contents: read
+      id-token: write
     strategy:
       fail-fast: false
       matrix:
@@ -595,9 +632,11 @@ jobs:
       - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
         with:
           python-version: "3.12"
-      - uses: bazel-contrib/setup-bazel@c5acdfb288317d0b5c0bbd7a396a3dc868bb0f86 # 0.19.0
+      - name: Prepare Bazel CI
+        uses: ./.github/actions/prepare-bazel-ci
         with:
-          bazelisk-version: 1.28.1
+          target: ${{ matrix.target }}
+          cache-scope: bazel-release-primary
       - name: Build matching helper and native runtime
         shell: bash
         env:
@@ -608,7 +647,7 @@ jobs:
           # Release tags bump Cargo.toml without rewriting the workspace lockfile.
           # Refresh workspace versions before Bazel reads the Cargo dependency graph.
           (cd codex-rs && cargo update --workspace)
-          bazel build --config=release --macos_minimum_os=14.0 //codex-rs/voice-host:codex-voice-host //third_party/voice:native_runtime
+          bash .github/scripts/build-macos-voice.sh
           runtime="bazel-bin/third_party/voice/native_runtime_${PREFIX}"
           PYTHONPATH=third_party/voice python3 - "$runtime" "$TARGET" <<'PY'
           from pathlib import Path
@@ -629,10 +668,9 @@ jobs:
           if-no-files-found: error
 
   sign-macos-binaries:
-    needs: [build, build-macos-voice]
+    needs: [tag-check, build, build-macos-voice]
     if: ${{ always() && needs.build.result == 'success' && needs.build-macos-voice.result == 'success' }}
     name: Sign macOS binaries - ${{ matrix.target }} - ${{ matrix.bundle }} - ${{ matrix.build-system }}
-    continue-on-error: ${{ matrix.build-system == 'bazel' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     environment:
@@ -648,7 +686,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        build-system: [cargo, bazel]
+        build-system: ${{ fromJSON(needs.tag-check.outputs.build-systems) }}
         target:
           - aarch64-apple-darwin
           - x86_64-apple-darwin
@@ -657,19 +695,19 @@ jobs:
           - target: aarch64-apple-darwin
             bundle: primary
             artifact_name: aarch64-apple-darwin
-            binaries: "codex codex-code-mode-host codex-responses-api-proxy"
+            binaries: "codex codex-code-mode-host codex-exec-server codex-responses-api-proxy"
           - target: aarch64-apple-darwin
             bundle: app-server
             artifact_name: aarch64-apple-darwin-app-server
-            binaries: "codex-app-server codex-code-mode-host"
+            binaries: "codex-app-server codex-code-mode-host codex-exec-server"
           - target: x86_64-apple-darwin
             bundle: primary
             artifact_name: x86_64-apple-darwin
-            binaries: "codex codex-code-mode-host codex-responses-api-proxy"
+            binaries: "codex codex-code-mode-host codex-exec-server codex-responses-api-proxy"
           - target: x86_64-apple-darwin
             bundle: app-server
             artifact_name: x86_64-apple-darwin-app-server
-            binaries: "codex-app-server codex-code-mode-host"
+            binaries: "codex-app-server codex-code-mode-host codex-exec-server"
 
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -689,9 +727,10 @@ jobs:
           name: voice-${{ matrix.target }}-unsigned
           path: ${{ runner.temp }}/unsigned-voice
 
-      - name: Set up AKV PKCS11 macOS signing
-        uses: ./.github/actions/setup-akv-pkcs11-codesigning
+      - name: Sign and notarize macOS binaries and helpers
+        uses: ./.github/scripts/macos-signing/actions/sign
         with:
+          artifact: binaries
           rcodesign-blob-uri: ${{ secrets.AKV_CODESIGN_RCODESIGN_BLOB_URI }}
           rcodesign-sha256: ${{ secrets.AKV_CODESIGN_RCODESIGN_SHA256 }}
           akv-pkcs11-library-blob-uri: ${{ secrets.AKV_CODESIGN_PKCS11_LIBRARY_BLOB_URI }}
@@ -703,146 +742,15 @@ jobs:
           key-name: ${{ secrets.AKV_CODESIGN_KEY_NAME }}
           key-version: ${{ secrets.AKV_CODESIGN_KEY_VERSION || '' }}
           certificate-sha256: ${{ secrets.AKV_CODESIGN_CERTIFICATE_SHA256 || '' }}
-
-      - name: Sign and notarize macOS binaries
-        shell: bash
-        env:
-          TARGET: ${{ matrix.target }}
-          BINARIES: ${{ matrix.binaries }}
-          APPLE_NOTARIZATION_AKV_KEY_NAME: ${{ secrets.AKV_NOTARIZATION_KEY_NAME }}
-          APPLE_NOTARIZATION_AKV_KEY_VERSION: ${{ secrets.AKV_NOTARIZATION_KEY_VERSION }}
-        run: |
-          set -euo pipefail
-
-          input_dir="${RUNNER_TEMP}/unsigned-macos"
-          output_dir="${GITHUB_WORKSPACE}/signed-macos/${TARGET}"
-          report_dir="${GITHUB_WORKSPACE}/macos-binary-signing-verification/${TARGET}"
-          mkdir -p "$output_dir" "$report_dir"
-
-          for binary in ${BINARIES}; do
-            unsigned_path="${input_dir}/${binary}-${TARGET}-unsigned.zst"
-            signed_path="${output_dir}/${binary}"
-            if [[ ! -f "$unsigned_path" ]]; then
-              echo "Unsigned binary $unsigned_path not found"
-              exit 1
-            fi
-
-            zstd -d --stdout "$unsigned_path" >"$signed_path"
-            chmod 0755 "$signed_path"
-
-            entitlements="${GITHUB_WORKSPACE}/.github/scripts/macos-signing/${binary}.entitlements.plist"
-            if [[ ! -f "$entitlements" ]]; then
-              echo "Entitlements file $entitlements not found"
-              exit 1
-            fi
-
-            .github/scripts/macos-signing/sign_macos_code.sh \
-              --target "$signed_path" \
-              --identity unused \
-              --deep false \
-              --identifier "$binary" \
-              --options runtime \
-              --timestamp true \
-              --entitlements "$entitlements"
-
-            mkdir -p "${report_dir}/${binary}"
-            rcodesign print-signature-info "$signed_path" \
-              >"${report_dir}/${binary}/signature-info.yaml"
-
-            .github/scripts/macos-signing/notarize_macos_binary_with_akv.sh \
-              --binary "$signed_path" \
-              --report-dir "${report_dir}/${binary}"
-          done
-
-      - name: Fetch, sign, and notarize pinned macOS helpers
-        if: ${{ matrix.bundle == 'primary' }}
-        shell: bash
-        env:
-          TARGET: ${{ matrix.target }}
-          APPLE_NOTARIZATION_AKV_KEY_NAME: ${{ secrets.AKV_NOTARIZATION_KEY_NAME }}
-          APPLE_NOTARIZATION_AKV_KEY_VERSION: ${{ secrets.AKV_NOTARIZATION_KEY_VERSION }}
-        run: |
-          set -euo pipefail
-
-          signed_root="${GITHUB_WORKSPACE}/signed-resources/${TARGET}"
-          mkdir -p "$signed_root"
-
-          PYTHONPATH="${GITHUB_WORKSPACE}/scripts" python3 - "$TARGET" "$signed_root" <<'PY'
-          import shutil
-          import sys
-          from pathlib import Path
-
-          from codex_package.ripgrep import fetch_rg
-          from codex_package.targets import TARGET_SPECS
-
-          spec = TARGET_SPECS[sys.argv[1]]
-          signed_root = Path(sys.argv[2])
-          shutil.copy2(fetch_rg(spec), signed_root / "rg")
-          PY
-
-          for resource in rg; do
-            binary="${signed_root}/${resource}"
-            report_dir="${GITHUB_WORKSPACE}/macos-binary-signing-verification/${TARGET}/${resource}"
-            mkdir -p "$report_dir"
-            chmod 0755 "$binary"
-            .github/scripts/macos-signing/sign_macos_code.sh \
-              --target "$binary" \
-              --identity unused \
-              --deep false \
-              --identifier "com.openai.codex.${resource}" \
-              --options runtime \
-              --timestamp true
-
-            rcodesign print-signature-info "$binary" \
-              >"${report_dir}/signature-info.yaml"
-
-            .github/scripts/macos-signing/notarize_macos_binary_with_akv.sh \
-              --binary "$binary" \
-              --report-dir "$report_dir"
-          done
-
-      - name: Sign and notarize voice runtime
-        if: ${{ matrix.bundle == 'primary' }}
-        shell: bash
-        env:
-          TARGET: ${{ matrix.target }}
-          APPLE_NOTARIZATION_AKV_KEY_NAME: ${{ secrets.AKV_NOTARIZATION_KEY_NAME }}
-          APPLE_NOTARIZATION_AKV_KEY_VERSION: ${{ secrets.AKV_NOTARIZATION_KEY_VERSION }}
-        run: |
-          set -euo pipefail
-          unsigned="${RUNNER_TEMP}/unsigned-voice/extracted"
-          signed="${GITHUB_WORKSPACE}/signed-voice/${TARGET}"
-          mkdir -p "$unsigned" "$signed"
-          tar -xzf "${RUNNER_TEMP}/unsigned-voice/voice-unsigned-${TARGET}.tar.gz" -C "$unsigned"
-          python3 third_party/voice/release_runtime.py stage \
-            --target "$TARGET" --source "$unsigned/runtime" --output "$signed/runtime"
-          cp "$unsigned/codex-voice-host" "$signed/codex-voice-host"
-          chmod 0755 "$signed/codex-voice-host"
-
-          while IFS= read -r -d '' library; do
-            name="$(basename "$library")"
-            .github/scripts/macos-signing/sign_macos_code.sh \
-              --target "$library" --identity unused --deep false \
-              --identifier "com.openai.codex.voice.${name}" \
-              --options runtime --timestamp true
-          done < <(find "$signed/runtime" -name '*.dylib' -type f -print0)
-          .github/scripts/macos-signing/sign_macos_code.sh \
-            --target "$signed/codex-voice-host" --identity unused --deep false \
-            --identifier com.openai.codex.voice-host --options runtime --timestamp true \
-            --entitlements .github/scripts/macos-signing/codex-voice-host.entitlements.plist
-
-          # Notarize the actual signed closure together, then hash those bytes.
-          (cd "$signed" && zip -qr "${RUNNER_TEMP}/voice-${TARGET}.zip" runtime codex-voice-host)
-          report_dir="${GITHUB_WORKSPACE}/macos-binary-signing-verification/${TARGET}/voice"
-          mkdir -p "$report_dir"
-          python3 .github/scripts/macos-signing/notarize_with_akv.py \
-            --file "${RUNNER_TEMP}/voice-${TARGET}.zip" \
-            --report-log "${report_dir}/notarization.json" \
-            --max-wait-seconds 600
-          python3 third_party/voice/release_runtime.py seal \
-            --target "$TARGET" --output "$signed/runtime"
-          tar -C "$signed" -czf "${GITHUB_WORKSPACE}/signed-voice-${TARGET}.tar.gz" \
-            runtime codex-voice-host
+          signer-service-enabled: ${{ vars.CODEX_PUBLIC_MACOS_SIGNER_SERVICE_ENABLED || 'false' }}
+          signer-service-endpoint: ${{ vars.CODEX_PUBLIC_MACOS_SIGNER_SERVICE_ENDPOINT }}
+          signer-service-purpose: ${{ vars.CODEX_PUBLIC_MACOS_SIGNER_SERVICE_PURPOSE }}
+          signer-service-key-id: ${{ vars.CODEX_PUBLIC_MACOS_SIGNER_SERVICE_KEY_ID }}
+          akv-notarization-key-name: ${{ secrets.AKV_NOTARIZATION_KEY_NAME }}
+          akv-notarization-key-version: ${{ secrets.AKV_NOTARIZATION_KEY_VERSION }}
+          target: ${{ matrix.target }}
+          binaries: ${{ matrix.binaries }}
+          bundle: ${{ matrix.bundle }}
 
       - name: Upload signed voice runtime
         if: ${{ matrix.bundle == 'primary' }}
@@ -876,9 +784,8 @@ jobs:
           if-no-files-found: warn
 
   package-macos:
-    needs: sign-macos-binaries
+    needs: [tag-check, sign-macos-binaries]
     name: Package macOS artifacts - ${{ matrix.target }} - ${{ matrix.bundle }} - ${{ matrix.build-system }}
-    continue-on-error: ${{ matrix.build-system == 'bazel' }}
     runs-on: macos-15-xlarge
     timeout-minutes: 45
     permissions:
@@ -893,7 +800,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        build-system: [cargo, bazel]
+        build-system: ${{ fromJSON(needs.tag-check.outputs.build-systems) }}
         target:
           - aarch64-apple-darwin
           - x86_64-apple-darwin
@@ -902,22 +809,22 @@ jobs:
           - target: aarch64-apple-darwin
             bundle: primary
             artifact_name: aarch64-apple-darwin
-            binaries: "codex codex-code-mode-host codex-responses-api-proxy"
+            binaries: "codex codex-code-mode-host codex-exec-server codex-responses-api-proxy"
             build_dmg: "true"
           - target: aarch64-apple-darwin
             bundle: app-server
             artifact_name: aarch64-apple-darwin-app-server
-            binaries: "codex-app-server codex-code-mode-host"
+            binaries: "codex-app-server codex-code-mode-host codex-exec-server"
             build_dmg: "false"
           - target: x86_64-apple-darwin
             bundle: primary
             artifact_name: x86_64-apple-darwin
-            binaries: "codex codex-code-mode-host codex-responses-api-proxy"
+            binaries: "codex codex-code-mode-host codex-exec-server codex-responses-api-proxy"
             build_dmg: "true"
           - target: x86_64-apple-darwin
             bundle: app-server
             artifact_name: x86_64-apple-darwin-app-server
-            binaries: "codex-app-server codex-code-mode-host"
+            binaries: "codex-app-server codex-code-mode-host codex-exec-server"
             build_dmg: "false"
 
     steps:
@@ -944,49 +851,13 @@ jobs:
           name: voice-${{ matrix.target }}-signed${{ env.ARTIFACT_SUFFIX }}
           path: ${{ runner.temp }}/signed-voice
 
-      - name: Verify signed voice runtime
-        if: ${{ matrix.bundle == 'primary' }}
-        shell: bash
-        env:
-          TARGET: ${{ matrix.target }}
-        run: |
-          set -euo pipefail
-          root="${RUNNER_TEMP}/signed-voice/${TARGET}"
-          mkdir -p "$root"
-          tar -xzf "${RUNNER_TEMP}/signed-voice/signed-voice-${TARGET}.tar.gz" -C "$root"
-          case "$TARGET" in
-            aarch64-apple-darwin) arch=arm64 ;;
-            x86_64-apple-darwin) arch=x86_64 ;;
-            *) exit 1 ;;
-          esac
-          PYTHONPATH="${GITHUB_WORKSPACE}/third_party/voice" python3 - "$root/runtime" "$TARGET" <<'PY'
-          from pathlib import Path
-          import sys
-          from package_runtime import runtime_files
-          runtime_files(Path(sys.argv[1]).resolve(strict=True), sys.argv[2], public_release=True)
-          PY
-          while IFS= read -r -d '' binary; do
-            lipo "$binary" -verify_arch "$arch"
-            codesign --verify --strict --verbose=2 "$binary"
-          done < <(find "$root/runtime" -name '*.dylib' -type f -print0)
-          lipo "$root/codex-voice-host" -verify_arch "$arch"
-          codesign --verify --strict --verbose=2 "$root/codex-voice-host"
-
-      - name: Verify signed macOS binaries
-        shell: bash
-        run: |
-          set -euo pipefail
-          for binary in ${{ matrix.binaries }}; do
-            binary_path="target/${{ matrix.target }}/release/${binary}"
-            chmod 0755 "$binary_path"
-            codesign --verify --strict --verbose=2 "$binary_path"
-          done
-
-          for resource in rg; do
-            resource_path="signed-resources/${{ matrix.target }}/${resource}"
-            chmod 0755 "$resource_path"
-            codesign --verify --strict --verbose=2 "$resource_path"
-          done
+      - name: Verify macOS binaries and voice runtime
+        uses: ./.github/scripts/macos-signing/actions/verify
+        with:
+          artifact: binaries
+          target: ${{ matrix.target }}
+          binaries: ${{ matrix.binaries }}
+          bundle: ${{ matrix.bundle }}
 
       - name: Stage macOS artifacts
         shell: bash
@@ -996,9 +867,9 @@ jobs:
           mkdir -p "$dest"
 
           for binary in ${{ matrix.binaries }}; do
-            # Both variants package the host, but only the primary bundle publishes
+            # Both variants package the host and executor; only the primary publishes
             # standalone binary archives to avoid duplicate release asset names.
-            if [[ "${{ matrix.bundle }}" == "app-server" && "$binary" == "codex-code-mode-host" ]]; then
+            if [[ "${{ matrix.bundle }}" == "app-server" && ( "$binary" == "codex-code-mode-host" || "$binary" == "codex-exec-server" ) ]]; then
               continue
             fi
             cp "target/${{ matrix.target }}/release/${binary}" "$dest/${binary}-${{ matrix.target }}"
@@ -1078,6 +949,12 @@ jobs:
           path: codex-rs/target/${{ matrix.target }}/release/codex-${{ matrix.target }}.dmg
           if-no-files-found: error
 
+      - name: Set up Python release tools
+        if: ${{ matrix.build-system == 'cargo' && matrix.bundle == 'primary' }}
+        uses: ./.github/actions/setup-python-release-tools
+        with:
+          group: runtime
+
       - name: Build Python runtime wheel
         if: ${{ matrix.build-system == 'cargo' && matrix.bundle == 'primary' }}
         shell: bash
@@ -1096,9 +973,6 @@ jobs:
               exit 1
               ;;
           esac
-
-          python3 -m venv "${RUNNER_TEMP}/python-runtime-build-venv"
-          "${RUNNER_TEMP}/python-runtime-build-venv/bin/python" -m pip install build
 
           # The wheel keeps its macOS 10.9/11 tags. The native voice build
           # currently targets macOS 14, so keep it in the release archives and
@@ -1127,7 +1001,8 @@ jobs:
             "$wheel_archive" \
             --codex-version "${GITHUB_REF_NAME}" \
             --platform-tag "$platform_tag"
-          "${RUNNER_TEMP}/python-runtime-build-venv/bin/python" -m build --wheel --outdir "$wheel_dir" "$stage_dir"
+          uv build --offline --no-build-isolation --no-create-gitignore \
+            --python "${RUNNER_TEMP}/python-runtime-build-venv" --wheel --out-dir "$wheel_dir" "$stage_dir"
 
       - name: Upload Python runtime wheel
         if: ${{ matrix.build-system == 'cargo' && matrix.bundle == 'primary' }}
@@ -1160,9 +1035,8 @@ jobs:
           if-no-files-found: error
 
   sign-macos-dmg:
-    needs: package-macos
+    needs: [tag-check, package-macos]
     name: Sign macOS DMG - ${{ matrix.target }} - ${{ matrix.build-system }}
-    continue-on-error: ${{ matrix.build-system == 'bazel' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     environment:
@@ -1178,7 +1052,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        build-system: [cargo, bazel]
+        build-system: ${{ fromJSON(needs.tag-check.outputs.build-systems) }}
         target:
           - aarch64-apple-darwin
           - x86_64-apple-darwin
@@ -1199,9 +1073,10 @@ jobs:
           name: ${{ matrix.artifact_name }}-unsigned-dmg${{ env.ARTIFACT_SUFFIX }}
           path: ${{ runner.temp }}/unsigned-dmg
 
-      - name: Set up AKV PKCS11 macOS signing
-        uses: ./.github/actions/setup-akv-pkcs11-codesigning
+      - name: Sign and notarize the macOS DMG
+        uses: ./.github/scripts/macos-signing/actions/sign
         with:
+          artifact: dmg
           rcodesign-blob-uri: ${{ secrets.AKV_CODESIGN_RCODESIGN_BLOB_URI }}
           rcodesign-sha256: ${{ secrets.AKV_CODESIGN_RCODESIGN_SHA256 }}
           akv-pkcs11-library-blob-uri: ${{ secrets.AKV_CODESIGN_PKCS11_LIBRARY_BLOB_URI }}
@@ -1213,39 +1088,13 @@ jobs:
           key-name: ${{ secrets.AKV_CODESIGN_KEY_NAME }}
           key-version: ${{ secrets.AKV_CODESIGN_KEY_VERSION || '' }}
           certificate-sha256: ${{ secrets.AKV_CODESIGN_CERTIFICATE_SHA256 || '' }}
-
-      - name: Sign, notarize, and staple macOS DMG
-        shell: bash
-        env:
-          TARGET: ${{ matrix.target }}
-          APPLE_NOTARIZATION_AKV_KEY_NAME: ${{ secrets.AKV_NOTARIZATION_KEY_NAME }}
-          APPLE_NOTARIZATION_AKV_KEY_VERSION: ${{ secrets.AKV_NOTARIZATION_KEY_VERSION }}
-        run: |
-          set -euo pipefail
-
-          dmg_path="${RUNNER_TEMP}/unsigned-dmg/codex-${TARGET}.dmg"
-          report_dir="${GITHUB_WORKSPACE}/macos-dmg-signing-verification/${TARGET}"
-          if [[ ! -f "$dmg_path" ]]; then
-            echo "Unsigned DMG $dmg_path not found"
-            exit 1
-          fi
-
-          .github/scripts/macos-signing/sign_macos_code.sh \
-            --target "$dmg_path" \
-            --identity unused \
-            --deep false \
-            --timestamp true
-
-          mkdir -p "$report_dir"
-          rcodesign print-signature-info "$dmg_path" \
-            >"${report_dir}/signature-info-before-notarization.yaml"
-
-          .github/scripts/macos-signing/notarize_macos_dmg_with_akv.sh \
-            --dmg "$dmg_path" \
-            --report-dir "$report_dir"
-
-          rcodesign print-signature-info "$dmg_path" \
-            >"${report_dir}/signature-info.yaml"
+          signer-service-enabled: ${{ vars.CODEX_PUBLIC_MACOS_SIGNER_SERVICE_ENABLED || 'false' }}
+          signer-service-endpoint: ${{ vars.CODEX_PUBLIC_MACOS_SIGNER_SERVICE_ENDPOINT }}
+          signer-service-purpose: ${{ vars.CODEX_PUBLIC_MACOS_SIGNER_SERVICE_PURPOSE }}
+          signer-service-key-id: ${{ vars.CODEX_PUBLIC_MACOS_SIGNER_SERVICE_KEY_ID }}
+          akv-notarization-key-name: ${{ secrets.AKV_NOTARIZATION_KEY_NAME }}
+          akv-notarization-key-version: ${{ secrets.AKV_NOTARIZATION_KEY_VERSION }}
+          target: ${{ matrix.target }}
 
       - name: Upload signed macOS DMG
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
@@ -1264,10 +1113,10 @@ jobs:
 
   finalize-macos:
     needs:
+      - tag-check
       - package-macos
       - sign-macos-dmg
     name: Verify macOS artifacts - ${{ matrix.target }} - ${{ matrix.bundle }} - ${{ matrix.build-system }}
-    continue-on-error: ${{ matrix.build-system == 'bazel' }}
     runs-on: macos-15-xlarge
     timeout-minutes: 30
     permissions:
@@ -1282,7 +1131,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        build-system: [cargo, bazel]
+        build-system: ${{ fromJSON(needs.tag-check.outputs.build-systems) }}
         target:
           - aarch64-apple-darwin
           - x86_64-apple-darwin
@@ -1291,22 +1140,22 @@ jobs:
           - target: aarch64-apple-darwin
             bundle: primary
             artifact_name: aarch64-apple-darwin
-            binaries: "codex codex-code-mode-host codex-responses-api-proxy"
+            binaries: "codex codex-code-mode-host codex-exec-server codex-responses-api-proxy"
             verify_dmg: "true"
           - target: aarch64-apple-darwin
             bundle: app-server
             artifact_name: aarch64-apple-darwin-app-server
-            binaries: "codex-app-server codex-code-mode-host"
+            binaries: "codex-app-server codex-code-mode-host codex-exec-server"
             verify_dmg: "false"
           - target: x86_64-apple-darwin
             bundle: primary
             artifact_name: x86_64-apple-darwin
-            binaries: "codex codex-code-mode-host codex-responses-api-proxy"
+            binaries: "codex codex-code-mode-host codex-exec-server codex-responses-api-proxy"
             verify_dmg: "true"
           - target: x86_64-apple-darwin
             bundle: app-server
             artifact_name: x86_64-apple-darwin-app-server
-            binaries: "codex-app-server codex-code-mode-host"
+            binaries: "codex-app-server codex-code-mode-host codex-exec-server"
             verify_dmg: "false"
 
     steps:
@@ -1333,171 +1182,14 @@ jobs:
           name: ${{ matrix.artifact_name }}-signed-dmg${{ env.ARTIFACT_SUFFIX }}
           path: ${{ runner.temp }}/signed-dmg
 
-      - name: Verify signed macOS artifacts
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          target="${{ matrix.target }}"
-          packaged_dir="dist/${target}"
-          case "$target" in
-            aarch64-apple-darwin) expected_arch="arm64" ;;
-            x86_64-apple-darwin) expected_arch="x86_64" ;;
-            *)
-              echo "Unexpected macOS target: $target"
-              exit 1
-              ;;
-          esac
-
-          verify_signed_binary() {
-            local path="$1"
-            local binary="$2"
-            local actual_entitlements expected_entitlements normalized_actual normalized_expected
-
-            chmod 0755 "$path"
-            lipo "$path" -verify_arch "$expected_arch"
-            codesign --verify --strict --verbose=2 "$path"
-
-            expected_entitlements="${GITHUB_WORKSPACE}/.github/scripts/macos-signing/${binary}.entitlements.plist"
-            if [[ ! -f "$expected_entitlements" ]]; then
-              echo "Expected entitlements file $expected_entitlements not found"
-              exit 1
-            fi
-            actual_entitlements="$(mktemp)"
-            normalized_actual="$(mktemp)"
-            normalized_expected="$(mktemp)"
-            codesign -d --entitlements :- "$path" >"$actual_entitlements"
-            plutil -convert xml1 -o "$normalized_actual" "$actual_entitlements"
-            plutil -convert xml1 -o "$normalized_expected" "$expected_entitlements"
-            diff -u "$normalized_expected" "$normalized_actual"
-            rm -f "$actual_entitlements" "$normalized_actual" "$normalized_expected"
-          }
-
-          for binary in ${{ matrix.binaries }}; do
-            binary_path="${RUNNER_TEMP}/signed-binaries/${binary}"
-            verify_signed_binary "$binary_path" "$binary"
-
-            # The app-server package contains the host, but its standalone archives
-            # are omitted above to avoid duplicate release asset names.
-            if [[ "${{ matrix.bundle }}" == "app-server" && "$binary" == "codex-code-mode-host" ]]; then
-              continue
-            fi
-
-            direct_archive_dir="${RUNNER_TEMP}/direct-archive-${binary}-${target}"
-            rm -rf "$direct_archive_dir"
-            mkdir -p "$direct_archive_dir"
-            tar -xzf "${packaged_dir}/${binary}-${target}.tar.gz" -C "$direct_archive_dir"
-            verify_signed_binary "${direct_archive_dir}/${binary}-${target}" "$binary"
-
-            direct_zstd_path="${RUNNER_TEMP}/${binary}-${target}-from-zstd"
-            zstd -d --stdout "${packaged_dir}/${binary}-${target}.zst" >"$direct_zstd_path"
-            verify_signed_binary "$direct_zstd_path" "$binary"
-          done
-
-          case "${{ matrix.bundle }}" in
-            primary)
-              package_stem="codex-package"
-              package_entrypoint="codex"
-              ;;
-            app-server)
-              package_stem="codex-app-server-package"
-              package_entrypoint="codex-app-server"
-              ;;
-            *)
-              echo "Unexpected macOS bundle: ${{ matrix.bundle }}"
-              exit 1
-              ;;
-          esac
-
-          package_dir="${RUNNER_TEMP}/${package_stem}-${target}"
-          rm -rf "$package_dir"
-          mkdir -p "$package_dir"
-          tar -xzf "${packaged_dir}/${package_stem}-${target}.tar.gz" -C "$package_dir"
-          verify_signed_binary "${package_dir}/bin/${package_entrypoint}" "$package_entrypoint"
-          verify_signed_binary "${package_dir}/bin/codex-code-mode-host" "codex-code-mode-host"
-
-          for resource in \
-            "${package_dir}/codex-path/rg"
-          do
-            chmod 0755 "$resource"
-            lipo "$resource" -verify_arch "$expected_arch"
-            codesign --verify --strict --verbose=2 "$resource"
-            entitlements="$(mktemp)"
-            codesign -d --entitlements :- "$resource" >"$entitlements"
-            if [[ -s "$entitlements" ]]; then
-              echo "Bundled helper $resource must not have code-signing entitlements." >&2
-              plutil -p "$entitlements" >&2
-              exit 1
-            fi
-            rm -f "$entitlements"
-          done
-
-          if [[ "${{ matrix.bundle }}" == "primary" ]]; then
-            voice="${package_dir}/codex-resources/voice"
-            [[ -f "${voice}/lib/libgstreamer-1.0.0.dylib" ]]
-            export VOICE_BUILD_COMMIT="$(git rev-parse HEAD)"
-            PYTHONPATH="${GITHUB_WORKSPACE}/third_party/voice" python3 - "$voice" "$target" "$package_dir" <<'PY'
-          import json
-          import sys
-          from pathlib import Path
-          from package_runtime import runtime_files
-          from runtime import digest
-
-          voice, target, package = map(Path, sys.argv[1:])
-          runtime_files(voice.resolve(strict=True), str(target), public_release=True)
-          manifest = json.loads((voice / "manifest.json").read_text())
-          assert manifest["buildCommit"] == __import__("os").environ["VOICE_BUILD_COMMIT"]
-          for relative, expected in manifest["sha256"].items():
-              assert digest(package / relative) == expected, relative
-          PY
-            helper="${voice}/bin/codex-voice-host"
-            [[ "$("$helper" --build-commit)" == "$VOICE_BUILD_COMMIT" ]]
-            while IFS= read -r -d '' library; do
-              lipo "$library" -verify_arch "$expected_arch"
-              codesign --verify --strict --verbose=2 "$library"
-            done < <(find "$voice" -name '*.dylib' -type f -print0)
-            verify_signed_binary "$helper" "codex-voice-host"
-          fi
-
-          if [[ "${{ matrix.verify_dmg }}" != "true" ]]; then
-            exit 0
-          fi
-
-          dmg_path="${RUNNER_TEMP}/signed-dmg/codex-${target}.dmg"
-          mount_dir="${RUNNER_TEMP}/codex-dmg-mount-${target}"
-          if [[ ! -f "$dmg_path" ]]; then
-            echo "Signed DMG $dmg_path not found"
-            exit 1
-          fi
-
-          hdiutil verify "$dmg_path"
-          codesign --verify --strict --verbose=2 "$dmg_path"
-          xcrun stapler validate "$dmg_path"
-
-          rm -rf "$mount_dir"
-          mkdir -p "$mount_dir"
-          hdiutil attach "$dmg_path" -nobrowse -readonly -mountpoint "$mount_dir"
-          cleanup_mount() {
-            hdiutil detach "$mount_dir" >/dev/null
-          }
-          trap cleanup_mount EXIT
-
-          for binary in ${{ matrix.binaries }}; do
-            verify_signed_binary "${mount_dir}/${binary}" "$binary"
-          done
-
-          if [[ "${{ matrix.bundle }}" == "primary" ]]; then
-            [[ "$(readlink "${mount_dir}/codex")" == "bin/codex" ]]
-            cmp "${mount_dir}/codex-package.json" "${package_dir}/codex-package.json"
-            cmp "${mount_dir}/codex-resources/voice/manifest.json" \
-              "${package_dir}/codex-resources/voice/manifest.json"
-            cmp "${mount_dir}/codex-resources/voice/bin/codex-voice-host" \
-              "${package_dir}/codex-resources/voice/bin/codex-voice-host"
-          fi
-
-          cleanup_mount
-          trap - EXIT
-          cp "$dmg_path" "dist/${target}/codex-${target}.dmg"
+      - name: Verify macOS release artifacts
+        uses: ./.github/scripts/macos-signing/actions/verify
+        with:
+          artifact: artifacts
+          target: ${{ matrix.target }}
+          binaries: ${{ matrix.binaries }}
+          bundle: ${{ matrix.bundle }}
+          verify-dmg: ${{ matrix.verify_dmg }}
 
       - name: Suffix Bazel artifact filenames
         if: ${{ matrix.build-system == 'bazel' }}
@@ -1520,17 +1212,24 @@ jobs:
   # Keep provisioned packages separate from the legacy CLI/npm/installer layout.
   # Desktop consumes the versioned codex-provisioned manifest from this release.
   provisioned-macos-candidate:
-    needs: finalize-macos
+    needs: [tag-check, finalize-macos]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/rust-v') && vars.CODEX_PROVISIONED_MACOS_CANDIDATE == 'true'
     permissions:
       contents: read
       id-token: write
     uses: ./.github/workflows/rust-release-provisioned-macos.yml
+    with:
+      build-systems: ${{ needs.tag-check.outputs.build-systems }}
     secrets: inherit
 
   build-windows:
+    permissions:
+      contents: read
+      id-token: write
     needs: tag-check
     uses: ./.github/workflows/rust-release-windows.yml
+    with:
+      build-systems: ${{ needs.tag-check.outputs.build-systems }}
     secrets: inherit
 
   argument-comment-lint-release-assets:
@@ -1570,7 +1269,7 @@ jobs:
       - name: Setup Node.js for npm packaging
         uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
         with:
-          node-version: 22
+          node-version-file: .nvmrc
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -1585,11 +1284,57 @@ jobs:
             --package codex-responses-api-proxy \
             --package codex-sdk
 
-      - name: Upload staged npm packages
+      - name: Compress npm tarballs with libdeflate
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          shopt -s nullglob
+          tarballs=(dist/npm/*.tgz)
+          if (( ${#tarballs[@]} == 0 )); then
+            echo "::error::No npm tarballs found in dist/npm"
+            exit 1
+          fi
+
+          package="$RUNNER_TEMP/libdeflate-tools_1.19-1build1_amd64.deb"
+          curl --fail --silent --show-error --location --retry 3 \
+            https://archive.ubuntu.com/ubuntu/pool/universe/libd/libdeflate/libdeflate-tools_1.19-1build1_amd64.deb \
+            --output "$package"
+          echo "437b0eb96745d394a7ec13d41f58b8eb80f815b460cc9239dd48ac1327363638  $package" | sha256sum --check
+          dpkg-deb --extract "$package" "$RUNNER_TEMP/libdeflate"
+
+          recompress() (
+            tarball="$1"
+            scratch="$(mktemp -d)"
+            trap 'rm -rf "$scratch"' EXIT
+            candidate="$scratch/candidate.tgz"
+
+            # npm pack always emits gzip. Preserve its exact tar stream.
+            gzip -dc "$tarball" | tee "$scratch/package.tar" |
+              "$RUNNER_TEMP/libdeflate/usr/bin/libdeflate-gzip" -12 -c > "$candidate"
+            gzip -dc "$candidate" | cmp "$scratch/package.tar" -
+
+            original_size="$(stat -c %s "$tarball")"
+            candidate_size="$(stat -c %s "$candidate")"
+            size="$original_size"
+            if (( candidate_size < size )); then
+              mv "$candidate" "$tarball"
+              size="$candidate_size"
+            fi
+            echo "${tarball##*/}: $original_size -> $size bytes"
+          )
+          export -f recompress
+
+          # Lead with the largest tarballs and share the runner's available CPUs.
+          # shellcheck disable=SC2016 # The worker shell expands $1.
+          stat --printf='%s\t%n\0' -- "${tarballs[@]}" | sort -znr | cut -zf2- |
+            xargs -0 -n 1 -P "$(nproc)" bash -eo pipefail -c 'recompress "$1"' _
+
+      - name: Upload npm packages
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
           name: npm-packages
           path: dist/npm/*.tgz
+          compression-level: 0
           if-no-files-found: error
 
   release:
@@ -1756,39 +1501,7 @@ jobs:
           RELEASE_NOTES: ${{ steps.release_notes.outputs.path }}
           MAKE_LATEST: ${{ steps.release_name.outputs.make_latest }}
           PRERELEASE: ${{ steps.release_name.outputs.prerelease }}
-        run: |
-          set -euo pipefail
-
-          # Look up this tag, including drafts, without listing release history.
-          # API errors must fail the step rather than look like an absent release.
-          # shellcheck disable=SC2016
-          exists="$(gh api graphql \
-            -f query='query($owner:String!,$repo:String!,$tag:String!){repository(owner:$owner,name:$repo){release(tagName:$tag){databaseId}}}' \
-            -f owner="$GITHUB_REPOSITORY_OWNER" \
-            -f repo="${GITHUB_REPOSITORY#*/}" \
-            -f tag="$GITHUB_REF_NAME" \
-            --jq '.data.repository.release != null')"
-          release_args=(
-            --repo "$GITHUB_REPOSITORY"
-            --title "$RELEASE_NAME"
-            --notes-file "$RELEASE_NOTES"
-            --prerelease="$PRERELEASE"
-          )
-          if [[ "$exists" == false ]]; then
-            # Prereleases must be created directly to keep prereleased events.
-            draft=true
-            if [[ "$PRERELEASE" == true ]]; then
-              draft=false
-            fi
-            gh release create "$GITHUB_REF_NAME" "${release_args[@]}" \
-              --draft="$draft" --verify-tag --latest=false
-          fi
-
-          mapfile -d '' assets < <(find dist -type f -print0 | sort -z)
-          gh release upload "$GITHUB_REF_NAME" "${assets[@]}" \
-            --repo "$GITHUB_REPOSITORY" --clobber
-          gh release edit "$GITHUB_REF_NAME" "${release_args[@]}" \
-            --draft=false --latest="$MAKE_LATEST"
+        run: bash .github/scripts/publish-github-release.sh
 
   publish-r2-assets:
     name: publish-r2-assets
@@ -1884,8 +1597,8 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
         with:
-          # Node 24 bundles npm >= 11.5.1, which trusted publishing requires.
-          node-version: 24
+          # Trusted publishing requires the selected Node.js release to include npm >= 11.5.1.
+          node-version-file: .nvmrc
           registry-url: "https://registry.npmjs.org"
           scope: "@openai"
 
@@ -1919,6 +1632,9 @@ jobs:
         env:
           VERSION: ${{ needs.release.outputs.version }}
           NPM_TAG: ${{ needs.release.outputs.npm_tag }}
+          NPM_CONFIG_LOGLEVEL: verbose
+          NPM_CONFIG_LOGS_DIR: ${{ runner.temp }}/npm-publish-logs
+          NPM_CONFIG_LOGS_MAX: "100"
         run: |
           set -euo pipefail
           prefix=""
@@ -2010,24 +1726,41 @@ jobs:
               publish_cmd+=(--tag "${tag}")
             fi
 
-            echo "+ ${publish_cmd[*]}"
-            set +e
-            publish_output="$("${publish_cmd[@]}" 2>&1)"
-            publish_status=$?
-            set -e
+            # A fresh npm process obtains new OIDC credentials on each attempt.
+            for attempt in 1 2 3; do
+              echo "+ ${publish_cmd[*]} (attempt ${attempt}/3)"
+              set +e
+              publish_output="$("${publish_cmd[@]}" 2>&1)"
+              publish_status=$?
+              set -e
 
-            echo "${publish_output}"
-            if [[ ${publish_status} -eq 0 ]]; then
-              continue
-            fi
+              echo "${publish_output}"
+              if [[ ${publish_status} -eq 0 ]]; then
+                break
+              fi
 
-            if grep -qiE "previously published|cannot publish over|version already exists" <<< "${publish_output}"; then
-              echo "Skipping already-published package version for ${filename}"
-              continue
-            fi
+              if grep -qiE "previously published|cannot publish over|version already exists" <<< "${publish_output}"; then
+                echo "Skipping already-published package version for ${filename}"
+                break
+              fi
 
-            exit "${publish_status}"
+              if [[ ${attempt} -eq 3 ]]; then
+                exit "${publish_status}"
+              fi
+              delay=$((attempt * 10))
+              echo "Publishing ${filename} failed; retrying in ${delay} seconds."
+              sleep "${delay}"
+            done
           done
+
+      - name: Retain npm debug logs
+        if: always()
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: npm-publish-logs-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/npm-publish-logs/
+          if-no-files-found: ignore
+          retention-days: 7
 
   deploy-dev-website:
     name: Trigger developers.openai.com deploy
@@ -2116,7 +1849,24 @@ jobs:
             echo "::error::Expected x86_64 and aarch64 Windows archives for $RELEASE_TAG"
             exit 1
           fi
-          komac sync-fork
+          # GitHub sometimes fails the fork's updateRef mutation. Komac checks
+          # for an up-to-date fork on each attempt. Never replay PR submission.
+          for attempt in 1 2 3; do
+            status=0
+            output="$(komac sync-fork 2>&1)" || status=$?
+            printf '%s\n' "$output"
+            if (( status == 0 )); then
+              break
+            fi
+            if [[ $attempt == 3 || $status != 1 ||
+                  $output != *"failed to sync upstream changes"* ||
+                  $output != *"Something went wrong while executing your query"* ]]; then
+              exit "$status"
+            fi
+            delay=$((attempt * 10 + RANDOM % 10))
+            echo "Retrying WinGet fork sync in ${delay}s after a GitHub query error."
+            sleep "$delay"
+          done
           komac update OpenAI.Codex --version "$RELEASE_VERSION" --submit --urls "${urls[@]}"
           komac cleanup --only-merged
 

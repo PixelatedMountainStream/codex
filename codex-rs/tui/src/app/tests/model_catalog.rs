@@ -1,4 +1,5 @@
 use super::*;
+use crate::status::StatusAccountDisplay;
 use assert_matches::assert_matches;
 use codex_config::types::ModelAvailabilityNuxConfig;
 use codex_model_provider::create_model_provider;
@@ -23,6 +24,50 @@ fn bedrock_model_presets() -> Vec<ModelPreset> {
 }
 
 #[tokio::test]
+async fn queued_model_choice_expires_when_the_default_provider_changes() -> Result<()> {
+    let (mut app, mut events, _ops) = make_test_app_with_channels().await;
+    let (mut server, requests, proxy) =
+        Box::pin(session_lifecycle_requests::start_recording_app_server(
+            &app.config,
+            /*blocked_thread_list*/ None,
+            /*failed_thread_name*/ None,
+        ))
+        .await?;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let started = server.start_thread(&app.config).await?;
+    let thread_id = started.session.thread_id;
+    app.enqueue_primary_thread_session(started.session, started.turns)
+        .await?;
+    let original = app.chat_widget.current_model().to_string();
+    while events.try_recv().is_ok() {}
+    // An old row may arrive after a local switch, or after a different chat became active.
+    for (origin, switched) in [(thread_id, true), (ThreadId::new(), false)] {
+        *app.model_catalog.provider_write.lock().await = switched;
+        let queued = AppEvent::ScopedModelPicker {
+            backend: server.backend_id(),
+            thread_id: Some(origin),
+            event: Box::new(AppEvent::SelectSessionModel {
+                model: "foreign-only".into(),
+                effort: None,
+                service_tier: None,
+            }),
+        };
+        Box::pin(app.handle_event(&mut tui, &mut server, queued)).await?;
+        assert_eq!(app.chat_widget.current_model(), original);
+        assert!(
+            !std::iter::from_fn(|| events.try_recv().ok())
+                .any(|event| matches!(event, AppEvent::InsertHistoryCell(_)))
+        );
+    }
+    assert!(
+        session_lifecycle_requests::recorded_params(&requests, "thread/settings/update").is_empty()
+    );
+    server.shutdown().await?;
+    proxy.await??;
+    Ok(())
+}
+
+#[tokio::test]
 async fn model_picker_refresh_updates_app_catalog_from_app_server() -> Result<()> {
     let (mut app, mut rx, _op_rx) = make_test_app_with_channels().await;
     let mut app_server = start_config_write_test_app_server(&app).await?;
@@ -31,10 +76,9 @@ async fn model_picker_refresh_updates_app_catalog_from_app_server() -> Result<()
     let thread_id = ThreadId::new();
     let mut session = test_thread_session(thread_id, test_path_buf("/tmp/project"));
     session.model = "gpt-5.5".to_string();
-    app.primary_thread_id = Some(thread_id);
-    app.active_thread_id = Some(thread_id);
-    app.primary_session_configured = Some(session.clone());
-    app.thread_event_channels.insert(
+    app.bind_task_root(thread_id);
+    app.bind_thread_view(Some(thread_id));
+    app.threads.thread_event_channels.insert(
         thread_id,
         ThreadEventChannel::new_with_session(/*capacity*/ 4, session.clone(), Vec::new()),
     );
@@ -88,6 +132,11 @@ async fn model_picker_refresh_updates_app_catalog_from_app_server() -> Result<()
         model.default_service_tier = model
             .is_default
             .then(|| ServiceTier::Fast.request_value().to_string());
+        model.available_access_programs =
+            Some(codex_protocol::openai_models::ModelAccessPrograms {
+                daybreak_availability: Default::default(),
+                cyber: vec![codex_protocol::turn_input::CyberAccessProgram::Standard],
+            });
     }
     let expected = models.clone();
     Box::pin(app.handle_event(&mut tui, &mut app_server, loaded)).await?;
@@ -96,12 +145,9 @@ async fn model_picker_refresh_updates_app_catalog_from_app_server() -> Result<()
     assert!(!app.chat_widget.no_modal_or_popup_active());
 
     session.service_tier = fast.map(str::to_string);
-    let channel = &app.thread_event_channels[&thread_id];
+    let channel = &app.threads.thread_event_channels[&thread_id];
     let cached = channel.store.lock().await.session.clone();
-    assert_eq!(
-        (&app.primary_session_configured, &cached),
-        (&Some(session.clone()), &Some(session.clone()))
-    );
+    assert_eq!(cached.as_ref(), Some(&session));
     app.chat_widget.handle_thread_session(test_thread_session(
         ThreadId::new(),
         test_path_buf("/tmp/other"),
@@ -120,6 +166,69 @@ async fn model_picker_refresh_updates_app_catalog_from_app_server() -> Result<()
         ),
         (expected.clone(), expected)
     );
+    app.chat_widget.update_account_state(
+        Some(StatusAccountDisplay::ApiKey),
+        /*plan_type*/ None,
+        /*has_chatgpt_account*/ false,
+        /*has_codex_backend_auth*/ false,
+    );
+    let request_id = std::iter::from_fn(|| rx.try_recv().ok())
+        .filter_map(|event| match event {
+            AppEvent::FetchModels { request_id } => Some(request_id),
+            _ => None,
+        })
+        .last()
+        .expect("account-scoped model refresh");
+    let stripped = app.chat_widget.model_catalog().try_list_models()?;
+    Box::pin(app.handle_event(
+        &mut tui,
+        &mut app_server,
+        AppEvent::ApiKeyCompatModelsLoaded {
+            request_id,
+            result: Ok(stripped.clone()),
+        },
+    ))
+    .await?;
+    assert_eq!(app.model_catalog.try_list_models()?, stripped);
+
+    // Refreshing a resumed provider changes the picker, but not the defaults used below.
+    let mut other = test_thread_session(ThreadId::new(), test_path_buf("/tmp/other"));
+    other.model_provider_id = "alternate".into();
+    app.chat_widget.handle_thread_session(other);
+    let request_id = std::iter::from_fn(|| rx.try_recv().ok())
+        .find_map(|event| match event {
+            AppEvent::FetchModels { request_id } => Some(request_id),
+            _ => None,
+        })
+        .expect("provider-scoped model refresh");
+    let mut alternate = stripped[0].clone();
+    alternate.model = "alternate-only".into();
+    alternate.default_service_tier = None;
+    alternate.show_in_picker = true;
+    alternate.supported_reasoning_efforts.push(
+        codex_protocol::openai_models::ReasoningEffortPreset {
+            effort: ReasoningEffortConfig::Persistent,
+            description: "Continue working".into(),
+        },
+    );
+    Box::pin(app.handle_event(
+        &mut tui,
+        &mut app_server,
+        AppEvent::ApiKeyCompatModelsLoaded {
+            request_id,
+            result: Ok(vec![alternate.clone()]),
+        },
+    ))
+    .await?;
+    assert_eq!(app.model_catalog.models(), vec![alternate]);
+
+    Arc::make_mut(&mut app.model_catalog).backend = Some(app_server.backend_id());
+    let cfg = serde_json::from_value(serde_json::json!({"config":{"model_provider":"alternate"}}))?;
+    let mut destination = app.config.clone();
+    let prefs = &app.local_settings;
+    let choices = app.new_session_execution(&mut destination, &app_server, prefs, Some(&cfg));
+    assert!(choices.persistent_available);
+
     let mut config = app.config.clone();
     config.service_tier = None;
     config.features.enable(Feature::FastMode)?;
@@ -354,13 +463,28 @@ async fn prepare_startup_tooltip_override_persists_model_availability_nux_count(
         message: "gpt-5.6-terra is available".to_string(),
     });
 
-    let mut local_settings = crate::local_settings::LocalSettings::from(&config);
+    let mut local_settings = crate::test_support::client_settings(&config);
+    let stored = std::fs::read(&local_settings.user_config_path).ok();
+    let hidden = prepare_startup_tooltip_override(
+        &mut local_settings,
+        &presets,
+        /*is_first_run*/ false,
+        /*owned_screen*/ true,
+        /*selected*/ None,
+    )
+    .await;
+    let counts = &local_settings.tui.model_availability_nux.shown_count;
+    assert!(counts.is_empty());
+    assert_eq!(std::fs::read(&local_settings.user_config_path).ok(), stored);
     let tooltip = prepare_startup_tooltip_override(
         &mut local_settings,
         &presets,
         /*is_first_run*/ false,
+        /*owned_screen*/ false,
+        /*selected*/ None,
     )
     .await;
+    assert_eq!(hidden, tooltip);
 
     assert_eq!(tooltip.as_deref(), Some("gpt-5.6-terra is available"));
     assert_eq!(

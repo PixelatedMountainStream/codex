@@ -1,11 +1,16 @@
 use crate::policy_transforms::should_require_platform_sandbox;
 use codex_protocol::models::PermissionProfile;
+use codex_protocol::permissions::FileSystemPolicyProjection;
+use codex_protocol::permissions::FileSystemSandboxKind;
 use codex_protocol::permissions::FileSystemSandboxPolicy;
 use codex_utils_absolute_path::AbsolutePathBuf;
+use std::cell::OnceCell;
 use std::ffi::CString;
 use std::io::ErrorKind;
 use std::io::Read;
 use std::os::fd::AsRawFd;
+use std::os::fd::FromRawFd;
+use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
@@ -101,6 +106,24 @@ fn system_bwrap_has_user_namespace_access(system_bwrap_path: &Path, timeout: Dur
     };
 
     let deadline = Instant::now() + timeout;
+    // A pidfd becomes readable when this child exits, even if a descendant retains its stderr.
+    // Older kernels and restricted hosts can still use the bounded try_wait loop below.
+    // SAFETY: pidfd_open takes the live child's PID and zero flags, and returns an owned fd.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id(), 0_u32) };
+    if fd >= 0 {
+        // SAFETY: the successful syscall returned a new file descriptor owned by this scope.
+        let pidfd = unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) };
+        let mut event = libc::pollfd {
+            fd: pidfd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let timeout_ms = libc::c_int::try_from(remaining.as_nanos().div_ceil(1_000_000))
+            .unwrap_or(libc::c_int::MAX);
+        // SAFETY: event is one writable pollfd and pidfd remains open for the duration of poll.
+        unsafe { libc::poll(&mut event, 1, timeout_ms) };
+    }
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -217,62 +240,182 @@ pub fn find_executable_in_search_paths(
     let search_path = std::env::join_paths(search_paths).ok()?;
     let cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     let cwd_is_root = cwd.parent().is_none();
-    // Full-disk policies intentionally have no enumerated writable roots.
-    let full_disk_write = file_system_policy.has_full_disk_write_access();
-    let writable_roots = file_system_policy
-        .get_writable_roots_with_cwd_inheriting_root_metadata(sandbox_policy_cwd)
-        .into_iter()
-        .map(|mut root| {
-            if let Ok(canonical) = std::fs::canonicalize(&root.root)
-                && let Ok(canonical) = AbsolutePathBuf::from_absolute_path_checked(canonical)
-            {
-                for subpath in &mut root.read_only_subpaths {
-                    if let Ok(relative) = subpath.as_path().strip_prefix(root.root.as_path()) {
-                        *subpath = canonical.join(relative);
+    // For policies with potential writes, a host-protected installation can
+    // spare us policy resolution. Prefer the policy once resolved or read-only.
+    let read_only = file_system_policy.kind == FileSystemSandboxKind::Restricted
+        && !file_system_policy
+            .entries
+            .iter()
+            .any(|entry| entry.access.can_write());
+    let policy = OnceCell::new();
+    let resolved_policy = || {
+        policy
+            .get_or_init(|| {
+                let mut resolved = file_system_policy
+                    .resolve_for_enforcement(
+                        sandbox_policy_cwd,
+                        FileSystemPolicyProjection::PreSandboxExecutable,
+                    )
+                    .ok()?;
+                for root in &mut resolved.writable_roots {
+                    if let Ok(canonical) = std::fs::canonicalize(&root.root)
+                        && let Ok(canonical) =
+                            AbsolutePathBuf::from_absolute_path_checked(canonical)
+                    {
+                        for subpath in &mut root.read_only_subpaths {
+                            if let Ok(relative) =
+                                subpath.as_path().strip_prefix(root.root.as_path())
+                            {
+                                *subpath = canonical.join(relative);
+                            }
+                        }
+                        root.root = canonical;
                     }
                 }
-                root.root = canonical;
-            }
-            root
-        })
-        .collect::<Vec<_>>();
-    let policy_can_write = |path: &Path| {
-        full_disk_write
-            || writable_roots
-                .iter()
-                .any(|root| root.is_path_writable(path))
+                Some(resolved)
+            })
+            .as_ref()
     };
-    which::which_in_all(program, Some(search_path), &cwd)
-        .ok()?
+    // Losing a write grant does not make previously installed code trustworthy.
+    let previous_projects = file_system_policy
+        .entries
+        .iter()
+        .filter_map(|entry| entry.inherited_metadata_source()?.parent())
+        .collect::<std::collections::BTreeSet<_>>();
+    let policy_can_write = |path: &Path| {
+        resolved_policy().is_none_or(|resolved| {
+            resolved.has_full_disk_write_access
+                || previous_projects.iter().any(|root| path.starts_with(root))
+                || resolved
+                    .writable_roots
+                    .iter()
+                    .any(|root| root.is_path_writable(path))
+        })
+    };
+    fn both_allow(
+        policy_first: bool,
+        policy_allows: impl FnOnce() -> bool,
+        host_allows: impl FnOnce() -> bool,
+    ) -> bool {
+        if policy_first {
+            return policy_allows() && host_allows();
+        }
+        host_allows() && policy_allows()
+    }
+    let policy_first = || read_only || policy.get().is_some();
+    let file_is_writable = |path: &Path| {
+        both_allow(
+            policy_first(),
+            || policy_can_write(path),
+            || {
+                std::fs::symlink_metadata(path)
+                    .map_or(true, |metadata| !metadata.file_type().is_symlink())
+                    && current_user_can_modify(path)
+            },
+        )
+    };
+    let path_is_replaceable = |path: &Path| {
+        path.ancestors().any(|component| {
+            let Some(parent) = component.parent() else {
+                return false;
+            };
+            let Some(file_name) = component.file_name() else {
+                return false;
+            };
+            let Ok(parent) = std::fs::canonicalize(parent) else {
+                return true;
+            };
+            // Match policy through parent aliases without resolving the child symlink.
+            let component = parent.join(file_name);
+            // Read-only carveouts are bind mounts and cannot themselves
+            // be renamed/unlinked. Continue checking above them, since a
+            // mutable ancestor could still redirect the installation path.
+            both_allow(
+                policy_first(),
+                || {
+                    policy_can_write(&parent)
+                        && !resolved_policy().is_some_and(|resolved| {
+                            resolved.writable_roots.iter().any(|root| {
+                                root.read_only_subpaths
+                                    .iter()
+                                    .any(|path| path.as_path() == component.as_path())
+                            })
+                        })
+                },
+                || current_user_can_replace_child(&parent, &component),
+            )
+        })
+    };
+    let candidate = std::env::split_paths(&search_path)
+        .filter_map(|path| {
+            // Let which resolve explicit program paths and expand ~/bin entries.
+            let binary = if Path::new(program).components().count() > 1 || path.starts_with("~") {
+                PathBuf::from(program)
+            } else {
+                cwd.join(&path).join(program)
+            };
+            which::which_in(binary, Some(path), &cwd).ok()
+        })
         .find_map(|path| {
+            if !path.is_absolute() || path_is_replaceable(&path) {
+                return None;
+            }
+            let file_name = path.file_name()?;
+            let resolved_parent = std::fs::canonicalize(path.parent()?).ok()?;
+            let resolved_alias = resolved_parent.join(file_name);
+            if (!cwd_is_root && resolved_alias.starts_with(&cwd))
+                || file_is_writable(&resolved_alias)
+                || path_is_replaceable(&resolved_alias)
+            {
+                return None;
+            }
             let path = std::fs::canonicalize(path).ok()?;
+            // The parent itself can switch profiles before the first child
+            // resume. A checkout on PATH is not a system Bubblewrap install.
+            if program == SYSTEM_BWRAP_PROGRAM
+                && current_user_can_modify(&path)
+                && path.ancestors().skip(1).any(|dir| {
+                    let git = dir.join(".git");
+                    git.is_file() || git.join("HEAD").try_exists().unwrap_or(true)
+                })
+            {
+                return None;
+            }
             // Preserve read-only carveouts, but also check ancestors: a protected
             // file can still be replaced by renaming a writable parent directory.
             // Host-protected installations remain usable even with full-disk writes.
             if (!cwd_is_root && path.starts_with(&cwd))
-                || (policy_can_write(&path) && current_user_can_modify(&path))
-                || path.ancestors().any(|component| {
-                    let Some(parent) = component.parent() else {
-                        return false;
-                    };
-                    // Read-only carveouts are bind mounts and cannot themselves
-                    // be renamed/unlinked. Continue checking above them, since a
-                    // mutable ancestor could still redirect the installation path.
-                    let is_read_only_mount = writable_roots.iter().any(|root| {
-                        root.read_only_subpaths
-                            .iter()
-                            .any(|path| path.as_path() == component)
-                    });
-                    policy_can_write(parent)
-                        && !is_read_only_mount
-                        && current_user_can_modify(parent)
-                })
+                || file_is_writable(&path)
+                || path_is_replaceable(&path)
             {
                 None
             } else {
                 Some(path)
             }
-        })
+        });
+    // A failed policy resolution disqualifies the entire lookup.
+    if matches!(policy.get(), Some(None)) {
+        return None;
+    }
+    candidate
+}
+
+fn current_user_can_replace_child(parent: &Path, child: &Path) -> bool {
+    if !current_user_can_modify(parent) {
+        return false;
+    }
+    // SAFETY: geteuid has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    if euid == 0 {
+        return true;
+    }
+    let Ok(parent_metadata) = std::fs::metadata(parent) else {
+        return true;
+    };
+    if parent_metadata.mode() & libc::S_ISVTX == 0 || parent_metadata.uid() == euid {
+        return true;
+    }
+    std::fs::symlink_metadata(child).map_or(true, |metadata| metadata.uid() == euid)
 }
 
 fn current_user_can_modify(path: &Path) -> bool {

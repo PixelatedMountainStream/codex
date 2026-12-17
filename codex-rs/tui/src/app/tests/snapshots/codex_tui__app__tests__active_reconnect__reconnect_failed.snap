@@ -1,10 +1,13 @@
 ---
 source: tui/src/app/tests/active_reconnect_tests.rs
-expression: "render_bottom_popup(&app.chat_widget, 80)"
+expression: "format!(\"{error}\\n{}\",\nsuper::disconnect::normalize_reconnect_status(&render_bottom_popup(&app.chat_widget,\n80)))"
 ---
-• Reconnect failed — check the endpoint, then relaunch (0s)
+Automatic reconnect timed out while connecting to the server.
+  Couldn't reconnect to the app server
+  Check that the server is running. Copy unsent work before exiting.
 
 
-› Ask Codex to do anything
+› 1. Try again
+  2. Exit
 
-  ⌃c quit
+  enter select · esc back

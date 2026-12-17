@@ -14,6 +14,7 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
+          fetch-depth: 2
 
       - uses: ./.github/actions/setup-ci
 
@@ -27,9 +28,9 @@ jobs:
         run: python3 .github/scripts/verify_bazel_clippy_lints.py
 
       - name: Install uv
-        uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+        uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
         with:
-          version: "0.11.3"
+          version: "0.13.5"
 
       - name: Test downstream Python release resolution
         run: python3 -m unittest discover -s .github/scripts -p 'test_resolve_python_cli_release.py'
@@ -57,10 +58,16 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
         with:
-          node-version: 22
+          node-version-file: .nvmrc
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
+
+      - name: Check UI extensions versioning
+        env:
+          # The PR merge commit's first parent is the tested target branch.
+          UI_EXTENSIONS_BASE: HEAD^1
+        run: npm exec --yes --ignore-scripts --package=typescript@5.9.2 -- node --test codex-rs/tui/tests/fixtures/ui_tree/support.test.cjs
 
       - name: Ensure root README.md contains only ASCII and certain Unicode code points
         run: ./scripts/asciicheck.py README.md

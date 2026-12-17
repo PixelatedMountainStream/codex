@@ -1,35 +1,47 @@
-# What: restore explicit build-script dependency annotations used by Codex.
+# Restore build-script dependency annotations and use the annotated V8
+# build script to limit checkout to the Rust crate's Bazel inputs.
 # Scope: rules_rs crate-universe annotation plumbing only.
 
 diff --git a/rs/extensions.bzl b/rs/extensions.bzl
 --- a/rs/extensions.bzl
 +++ b/rs/extensions.bzl
-@@ -321,7 +321,7 @@ def _generate_hub_and_spokes(
-         kwargs = dict(
+@@ -324,7 +324,7 @@ crate.annotation(
              hub_name = hub_name,
+             crate_visibility = package["visibility"],
              gen_build_script = annotation.gen_build_script,
 -            build_script_deps = [],
 +            build_script_deps = annotation.build_script_deps,
-             build_script_deps_select = _select(feature_resolutions.build_deps),
+             build_script_deps_select = feature_resolutions.build_deps,
              build_script_data = annotation.build_script_data,
              build_script_data_select = annotation.build_script_data_select,
-@@ -881,9 +881,9 @@ _annotation = tag_class(
-         "build_script_data_select": _label_list_dict(
-             doc = "Labels to add to a crate's `cargo_build_script::data` attribute, keyed by platform triplet.",
-         ),
+@@ -855,2 +855,10 @@
+         attrs["patches"] = list(attrs["patches"])
++        # For this pin, v8/ and third_party/ are separate Bazel packages.
++        # Keep every other submodule in the Rust hub's original input set.
++        if (not attrs["use_git"] and
++            attrs["commit"] == "90a65f887a0c0f048f3784afbcb320b373c8a2e0" and
++            any([p.name == "rusty_v8_prebuilt_out_dir.patch" for p in attrs["patches"]])):
++            attrs["init_submodules"] = False
++            attrs["recursive_init_submodules"] = False
++            attrs["selected_submodules"] = ["build", "buildtools", "tools/clang", "tools/win"]
+         git_cargo_workspace_repository(
+@@ -996,9 +1004,9 @@ _annotation = tag_class(
+         # "build_script_data_glob": attr.string_list(
+         #     doc = "A list of glob patterns to add to a crate's `cargo_build_script::data` attribute",
+         # ),
 -        # "build_script_deps": attr.label_list(
 -        #     doc = "A list of labels to add to a crate's `cargo_build_script::deps` attribute.",
 -        # ),
 +        "build_script_deps": attr.string_list(
 +            doc = "A list of labels to add to a crate's `cargo_build_script::deps` attribute.",
 +        ),
-         "build_script_env": attr.string_dict(
-             doc = "Additional environment variables to set on a crate's `cargo_build_script::env` attribute.",
-         ),
+         "build_script_env_files": attr.label_list(
+             doc = "Files containing additional environment variables for a crate's `cargo_build_script`.",
+             allow_files = True,
 diff --git a/rs/private/annotations.bzl b/rs/private/annotations.bzl
 --- a/rs/private/annotations.bzl
 +++ b/rs/private/annotations.bzl
-@@ -2,6 +2,7 @@ def _crate_annotation(
+@@ -4,6 +4,7 @@ def _crate_annotation(
          additive_build_file = None,
          additive_build_file_content = "",
          gen_build_script = "auto",
@@ -37,7 +49,7 @@ diff --git a/rs/private/annotations.bzl b/rs/private/annotations.bzl
          build_script_data = [],
          build_script_data_select = {},
          build_script_env = {},
-@@ -30,6 +31,7 @@ def _crate_annotation(
+@@ -40,6 +41,7 @@ def _crate_annotation(
          additive_build_file = additive_build_file,
          additive_build_file_content = additive_build_file_content,
          gen_build_script = gen_build_script,
@@ -48,7 +60,8 @@ diff --git a/rs/private/annotations.bzl b/rs/private/annotations.bzl
 diff --git a/rs/private/repository_utils.bzl b/rs/private/repository_utils.bzl
 --- a/rs/private/repository_utils.bzl
 +++ b/rs/private/repository_utils.bzl
-@@ -298,6 +298,6 @@ rust_crate_attrs = {
+@@ -330,7 +330,7 @@ rust_crate_attrs = {
+     "crate_visibility": attr.label_list(default = ["//visibility:public"]),
      "hub_name": attr.string(),
      "gen_build_script": attr.string(),
 -    "build_script_deps": attr.label_list(),
@@ -56,3 +69,18 @@ diff --git a/rs/private/repository_utils.bzl b/rs/private/repository_utils.bzl
      "build_script_deps_select": _label_list_dict(),
      "build_script_data": attr.label_list(),
      "build_script_data_select": _label_list_dict(),
+diff --git a/rs/private/git_cargo_workspace_repository.bzl b/rs/private/git_cargo_workspace_repository.bzl
+--- a/rs/private/git_cargo_workspace_repository.bzl
++++ b/rs/private/git_cargo_workspace_repository.bzl
+@@ -87,1 +87,7 @@
+         git_repo(rctx, rctx.path("."))
++        if rctx.attr.selected_submodules:
++            result = rctx.execute(
++                ["git", "submodule", "update", "--init", "--checkout", "--recursive", "--depth", "1", "--"] + rctx.attr.selected_submodules,
++            )
++            if result.return_code != 0:
++                fail("Cannot fetch required submodules: " + result.stderr)
+@@ -105,2 +111,3 @@
+         "use_git": attr.bool(),
++        "selected_submodules": attr.string_list(),
+         "remote": attr.string(mandatory = True),

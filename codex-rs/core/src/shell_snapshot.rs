@@ -15,11 +15,13 @@ use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
 use codex_exec_server::Environment;
+use codex_network_proxy::CHILD_ONLY_CA_ENV_KEYS;
 use codex_network_proxy::CREDENTIAL_BROKER_ACTIVE_ENV_KEY;
 use codex_network_proxy::CredentialBrokerContext;
 use codex_network_proxy::NetworkProxy;
 use codex_network_proxy::brokered_credential_marker_env_keys;
 use codex_network_proxy::brokered_credential_value_env_keys;
+use codex_network_proxy::is_managed_mitm_ca_trust_bundle_path;
 use codex_otel::SessionTelemetry;
 use codex_protocol::ThreadId;
 use codex_protocol::config_types::ShellEnvironmentPolicy;
@@ -68,6 +70,17 @@ pub(crate) enum SnapshotCredentialBrokerState {
     Inactive,
     Unavailable,
     Ready(NetworkProxy),
+}
+
+impl SnapshotCredentialBrokerState {
+    pub(crate) fn for_proxy(proxy: NetworkProxy) -> Self {
+        if proxy.local_runtime().is_some() {
+            Self::Ready(proxy)
+        } else {
+            // Only the executor can mask credentials. Never capture a local login shell here.
+            Self::Unavailable
+        }
+    }
 }
 
 pub(crate) struct ShellSnapshotFile {
@@ -662,7 +675,7 @@ async fn capture_snapshot(
     }
     credential_broker
         .network_proxy
-        .apply_to_env_for_snapshot(&mut discovery_env);
+        .apply_to_env_for_snapshot(&mut discovery_env)?;
     let discovery_metadata = credential_broker
         .network_proxy
         .credential_broker_environment(&discovery_env);
@@ -689,8 +702,17 @@ async fn capture_snapshot(
     );
     credential_broker
         .network_proxy
-        .apply_to_env_for_snapshot(&mut env);
+        .apply_to_env_for_snapshot(&mut env)?;
     let mut snapshot_allowed_env = env.clone();
+    // The launcher supplies fresh CA defaults on replay. Retain overrides from shell startup.
+    for key in CHILD_ONLY_CA_ENV_KEYS {
+        if original_env
+            .get(key)
+            .is_some_and(|value| is_managed_mitm_ca_trust_bundle_path(value))
+        {
+            snapshot_allowed_env.remove(key);
+        }
+    }
     // The live broker regenerates this marker; captured dummies can belong to another scope.
     snapshot_allowed_env.remove("CODEX_NETWORK_PROXY_BROKERED_CREDENTIALS");
     for key in &provider_context_keys {
@@ -1046,7 +1068,7 @@ async fn run_script_with_timeout(
             env.remove("BASH_ENV");
             env.remove("ENV");
         }
-        credential_broker.network_proxy.apply_to_env(&mut env);
+        credential_broker.network_proxy.apply_to_env(&mut env)?;
         prepared_env = Some(env);
     }
     if let Some(sandbox) = sandbox {

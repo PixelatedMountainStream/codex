@@ -15,9 +15,9 @@
 
 One line per hook, read by `local/scripts/sync_upstream.py check` and the rust job in `local-ci.yml`. H1 and H4 have no dedicated test.
 
-- Tests: `cargo test -p codex-model-provider local_models_factory` (H2)
+- Tests: `cargo test -p codex-local-models --test hooks local_models_factory` (H2)
 - Tests: `cargo test -p codex-local-resume` (H3)
-- Tests: `cargo test -p codex-model-provider local_codec` and `cargo test -p codex-local-models codec` (H9)
+- Tests: `cargo test -p codex-local-models --test hooks local_codec` and `cargo test -p codex-local-models codec` (H9)
 
 ## H1 re-apply recipe
 

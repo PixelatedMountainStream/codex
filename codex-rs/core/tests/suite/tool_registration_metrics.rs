@@ -64,6 +64,11 @@ async fn sampling_records_tool_registrations_once_across_stream_retry() -> Resul
             model.experimental_supported_tools.clear();
         })
         .with_config(|config| {
+            // The feature flag alone cannot enable incremental tools on Responses API.
+            config
+                .features
+                .enable(Feature::IncrementalTools)
+                .expect("enable incremental tools");
             // Keep request_user_input as the only model-only registration.
             for feature in [
                 Feature::Collab,
@@ -99,6 +104,7 @@ async fn sampling_records_tool_registrations_once_across_stream_retry() -> Resul
                         name: name.to_string(),
                         description: format!("Workspace {name}."),
                         input_schema: input_schema.clone(),
+                        output_schema: None,
                         defer_loading,
                     })
                 })
@@ -132,13 +138,8 @@ async fn sampling_records_tool_registrations_once_across_stream_retry() -> Resul
     );
     let tools = body["tools"].as_array().expect("request tools");
     assert!(tools.iter().any(|tool| tool["type"] == "web_search"));
-    assert!(
-        tools
-            .iter()
-            .any(|tool| tool["name"] == "request_user_input")
-    );
-    // The direct-mode request exposes every direct registration, plus the one
-    // model-only registration and hosted web search. Namespace children count separately.
+    assert!(namespace_child_tool(&body, "message_user", "request_user_input").is_none());
+    // Count direct registrations, including each namespace child separately.
     let direct_count = tools
         .iter()
         .filter(|tool| tool["type"] != "web_search")
@@ -147,8 +148,7 @@ async fn sampling_records_tool_registrations_once_across_stream_retry() -> Resul
                 .and_then(Value::as_array)
                 .map_or(1, Vec::len)
         })
-        .sum::<usize>()
-        - 1;
+        .sum::<usize>();
 
     let snapshot = metrics.snapshot()?;
     let mut samples = BTreeMap::new();
@@ -166,6 +166,7 @@ async fn sampling_records_tool_registrations_once_across_stream_retry() -> Resul
                 .collect::<BTreeMap<_, _>>();
             assert_eq!(attributes.get("model").map(String::as_str), Some(MODEL));
             assert_eq!(attributes["tool_mode"], "direct");
+            assert_eq!(attributes["incremental_tools"], "false");
             assert!(
                 attributes.keys().all(|key| matches!(
                     *key,
@@ -177,6 +178,7 @@ async fn sampling_records_tool_registrations_once_across_stream_retry() -> Resul
                         | "app.version"
                         | "exposure"
                         | "tool_mode"
+                        | "incremental_tools"
                 )),
                 "registration telemetry must not label tool names or descriptions"
             );
@@ -190,9 +192,9 @@ async fn sampling_records_tool_registrations_once_across_stream_retry() -> Resul
         samples,
         BTreeMap::from([
             ("direct".to_string(), (1, direct_count as f64)),
-            ("direct_model_only".to_string(), (1, 1.0)),
+            ("direct_model_only".to_string(), (1, 0.0)),
             ("deferred".to_string(), (1, 1.0)),
-            ("deferred_model_only".to_string(), (1, 0.0)),
+            ("deferred_model_only".to_string(), (1, 1.0)),
             ("code_mode_only".to_string(), (1, 0.0)),
             ("hidden".to_string(), (1, 0.0)),
         ])

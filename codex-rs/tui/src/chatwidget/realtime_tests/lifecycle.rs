@@ -1,32 +1,9 @@
 //! Voice startup, shutdown, and retry maintain one active owned session.
 
+use super::super::session_lock::SessionLock;
 use super::*;
 use crate::app_event::RealtimeWebrtcStartupFailure;
 use pretty_assertions::assert_eq;
-
-#[tokio::test]
-async fn enabling_voice_on_an_open_thread_snapshots_the_new_thread_notice() {
-    let (mut chat, _sender, mut events, _ops) = make_chatwidget_manual_with_sender().await;
-    chat.set_feature_enabled(
-        codex_features::Feature::RealtimeConversation,
-        /*enabled*/ true,
-    );
-    commit_realtime_history_events(&mut chat, &mut events);
-    let rendered = std::iter::from_fn(|| events.try_recv().ok())
-        .filter_map(|event| match event {
-            AppEvent::InsertHistoryCell(cell) => Some(
-                cell.display_lines(/*width*/ 80)
-                    .into_iter()
-                    .map(|line| line.to_string())
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            ),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    insta::assert_snapshot!(rendered, @"• Voice conversations will be available in new threads.");
-}
 
 #[tokio::test]
 async fn voice_cannot_start_in_a_side_conversation() {
@@ -251,6 +228,78 @@ async fn voice_startup_failure_preserves_the_specific_error() {
 }
 
 #[tokio::test]
+async fn previous_terminals_close_on_shared_thread_does_not_cancel_local_offer() {
+    let (mut chat, _, _, _) = make_chatwidget_manual_with_sender().await;
+    let thread_id = ThreadId::new();
+    chat.thread_id = Some(thread_id);
+    chat.start_realtime_conversation(thread_id);
+    let close = ServerNotification::ThreadRealtimeClosed(
+        codex_app_server_protocol::ThreadRealtimeClosedNotification {
+            thread_id: thread_id.to_string(),
+            reason: Some("requested".into()),
+        },
+    );
+    chat.handle_server_notification(close.clone(), /*replay_kind*/ None);
+    chat.realtime_conversation
+        .startup_abort
+        .take()
+        .unwrap()
+        .abort();
+    chat.handle_server_notification(close, /*replay_kind*/ None);
+    assert_eq!(
+        chat.realtime_conversation.phase,
+        RealtimeConversationPhase::Starting
+    );
+    chat.reset_realtime_conversation();
+}
+
+#[tokio::test]
+async fn queued_provider_answer_is_rejected_before_takeover_wakeup_is_handled() {
+    let (mut chat, _sender, mut events, _ops) = make_chatwidget_manual_with_sender().await;
+    let thread_id = ThreadId::new();
+    start_voice_attempt_for_test(&mut chat, thread_id, /*attempt_id*/ 1);
+    chat.realtime_conversation.session_lock = Some(SessionLock::observe(
+        thread_id,
+        chat.app_event_tx.clone(),
+        async { Ok(Box::pin(std::future::pending()) as crate::session_lock::Activation) },
+        async { Ok(()) },
+    ));
+    while !matches!(
+        events.recv().await.unwrap(),
+        AppEvent::RealtimeSessionLockStopped { .. }
+    ) {}
+    // Leave the wakeup undispatched, as if the provider answer was ahead of it.
+    assert!(!chat.is_starting_realtime_attempt(thread_id, /*attempt_id*/ 1));
+}
+
+#[tokio::test]
+async fn takeover_stops_the_original_thread_and_explains_why() {
+    let (mut chat, _sender, mut events, mut ops) = make_chatwidget_manual_with_sender().await;
+    let thread_id = activate_voice(&mut chat);
+    chat.realtime_conversation.session_lock = Some(SessionLock::observe(
+        thread_id,
+        chat.app_event_tx.clone(),
+        async { Ok(Box::pin(std::future::pending()) as crate::session_lock::Activation) },
+        async { Ok(()) },
+    ));
+    while !matches!(
+        events.recv().await.unwrap(),
+        AppEvent::RealtimeSessionLockStopped { .. }
+    ) {}
+    chat.stop_if_session_locked();
+    assert_eq!(
+        ops.try_recv().unwrap(),
+        AppCommand::RealtimeConversationStop { thread_id }
+    );
+    commit_realtime_history_events(&mut chat, &mut events);
+    let cells = crate::chatwidget::tests::helpers::drain_insert_history(&mut events);
+    insta::assert_snapshot!(
+        cells[0][0].to_string(),
+        @"• Voice ended because you started voice in another terminal."
+    );
+}
+
+#[tokio::test]
 async fn voice_becomes_active_only_after_backend_and_current_peer_are_ready() {
     let (mut chat, _sender, mut events, _ops) = make_chatwidget_manual_with_sender().await;
     chat.realtime_conversation.phase = RealtimeConversationPhase::Starting;
@@ -432,6 +481,126 @@ async fn startup_retry_is_cancelled_while_waiting_for_backend_close() {
     );
 }
 
+fn watch_session_lock(
+    chat: &ChatWidget,
+    thread_id: ThreadId,
+) -> (SessionLock, tokio::sync::oneshot::Sender<()>) {
+    let (activate, activated) = tokio::sync::oneshot::channel();
+    let observer = SessionLock::observe(
+        thread_id,
+        chat.app_event_tx.clone(),
+        async { Ok(Box::pin(async { Ok(activated.await?) }) as crate::session_lock::Activation) },
+        std::future::pending(),
+    );
+    (observer, activate)
+}
+
+#[tokio::test]
+async fn already_locked_session_prevents_microphone_startup() {
+    let (chat, _, _events, _ops) = make_chatwidget_manual_with_sender().await;
+    let observer = SessionLock::observe(
+        ThreadId::new(),
+        chat.app_event_tx.clone(),
+        async { Ok(Box::pin(async { Ok(()) }) as crate::session_lock::Activation) },
+        std::future::pending(),
+    );
+    let (opened, microphone) = tokio::sync::oneshot::channel();
+    let abort = observer.start_media(move |_| {
+        let _ = opened.send(());
+    });
+    assert!(microphone.await.is_err());
+    assert!(abort.is_aborted());
+}
+
+#[tokio::test]
+async fn session_lock_stops_a_parked_call_and_ignores_its_late_notice_after_restart() {
+    let (mut chat, _, mut events, mut ops) = make_chatwidget_manual_with_sender().await;
+    let thread_id = activate_voice(&mut chat);
+    let (observer, activate) = watch_session_lock(&chat, thread_id);
+    let (opened, microphone) = tokio::sync::oneshot::channel();
+    observer.start_media(move |registration| {
+        let _ = opened.send(registration);
+    });
+    chat.realtime_conversation.session_lock = Some(observer);
+    let microphone =
+        futures::future::Abortable::new(std::future::pending::<()>(), microphone.await.unwrap());
+    chat.park_voice();
+    activate.send(()).unwrap();
+    // Media shuts down even before the UI dispatches the notice to the parked widget.
+    assert!(microphone.await.is_err());
+    let event = events.recv().await.unwrap();
+    assert!(
+        matches!(event, AppEvent::RealtimeSessionLockStopped { thread_id: owner } if owner == thread_id)
+    );
+    chat.stop_if_session_locked();
+    assert_eq!(
+        (chat.realtime_conversation.phase, ops.try_recv().ok()),
+        (
+            RealtimeConversationPhase::Inactive,
+            Some(AppCommand::RealtimeConversationStop { thread_id })
+        )
+    );
+    assert!(
+        std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(
+            event, AppEvent::BackgroundVoiceError { thread_id: owner, message: reason }
+            if owner == thread_id && reason.contains("session locked")
+        ))
+    );
+
+    chat.start_realtime_conversation(thread_id);
+    chat.stop_if_session_locked();
+    assert_eq!(
+        chat.realtime_conversation.phase,
+        RealtimeConversationPhase::Starting
+    );
+    chat.reset_realtime_conversation();
+}
+
+#[tokio::test]
+async fn session_lock_during_retry_cleanup_keeps_the_microphone_off() {
+    let (mut chat, _, mut events, mut ops) = make_chatwidget_manual_with_sender().await;
+    let thread_id = activate_voice(&mut chat);
+    let first_attempt = chat.realtime_conversation.attempt_id;
+    let (observer, activate) = watch_session_lock(&chat, thread_id);
+    chat.realtime_conversation.session_lock = Some(observer);
+    chat.realtime_conversation.phase = RealtimeConversationPhase::Starting;
+    chat.on_realtime_webrtc_connected(
+        first_attempt,
+        Err(codex_realtime_webrtc::ConnectionError::NegotiationTimedOut),
+    );
+    assert_eq!(
+        ops.try_recv().unwrap(),
+        AppCommand::RealtimeConversationStop { thread_id }
+    );
+    activate.send(()).unwrap();
+    while !matches!(
+        events.recv().await.unwrap(),
+        AppEvent::RealtimeSessionLockStopped { .. }
+    ) {}
+    // The close response can overtake dispatch of the queued session-lock event.
+    chat.on_realtime_conversation_closed(Some("requested".into()));
+    chat.stop_if_session_locked();
+    assert_eq!(
+        (
+            chat.realtime_conversation.phase,
+            chat.realtime_conversation.attempt_id
+        ),
+        (RealtimeConversationPhase::Inactive, first_attempt)
+    );
+    assert!(ops.try_recv().is_err());
+    commit_realtime_history_events(&mut chat, &mut events);
+    let rendered = std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|event| match event {
+            AppEvent::InsertHistoryCell(cell) => Some(cell.display_lines(/*width*/ 80)),
+            _ => None,
+        })
+        .flatten()
+        .map(|line| line.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    insta::assert_snapshot!("voice_session_lock_stop", rendered);
+}
+
 #[tokio::test]
 async fn startup_transport_close_before_peer_timeout_retries_once_and_ignores_old_result() {
     let (mut chat, _sender, mut events, mut ops) = make_chatwidget_manual_with_sender().await;
@@ -573,4 +742,30 @@ async fn failure_cleanup_does_not_attribute_stop_to_the_user() {
         .collect::<Vec<_>>()
         .join("\n");
     insta::assert_snapshot!("voice_device_failure_cleanup", rendered);
+}
+
+#[tokio::test]
+async fn acknowledged_stop_releases_voice_even_without_a_close_notification() {
+    let (mut chat, _, _, _) = make_chatwidget_manual_with_sender().await;
+    activate_voice(&mut chat);
+    chat.realtime_conversation.call = Some(codex_realtime_webrtc::VoiceCall::new(
+        std::env::temp_dir().join("voice.lock"),
+    ));
+    chat.realtime_conversation.phase = RealtimeConversationPhase::Stopping;
+    chat.realtime_stop_submitted();
+    assert!(chat.realtime_conversation.call.is_none());
+    // Leaving the old terminal must not submit another stop by thread ID.
+    assert!(chat.reset_realtime_conversation().is_none());
+}
+
+#[tokio::test]
+async fn takeover_during_attachment_frees_voice_controls_without_a_close() {
+    let (mut chat, _, _, _) = make_chatwidget_manual_with_sender().await;
+    chat.realtime_conversation.thread_id = Some(ThreadId::new());
+    chat.realtime_conversation.phase = RealtimeConversationPhase::Stopping;
+    chat.realtime_conversation.taken_over = true;
+
+    chat.realtime_stop_submitted();
+
+    assert!(!chat.realtime_conversation_is_running());
 }

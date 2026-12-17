@@ -25,9 +25,11 @@ use codex_config::types::McpServerConfig;
 use codex_config::types::McpServerEnvVar;
 use codex_config::types::McpServerTransportConfig;
 use codex_config::types::OAuthCredentialsStoreMode;
+use codex_core::AgentMcpMetadataRecipient;
 use codex_core::EnvironmentConfig;
 use codex_core::EnvironmentMcpPolicy;
 use codex_core::TurnInputRequest;
+use codex_core::TurnStartOptions;
 use codex_core::X_CODEX_ROUTING_HINT_HEADER;
 use codex_core::config::Config;
 use codex_core::windows_sandbox::WindowsSandboxLevelExt;
@@ -92,11 +94,13 @@ use codex_protocol::protocol::TurnSettingsUpdate;
 use codex_protocol::protocol::TurnSettingsUpdateOutcome;
 use codex_protocol::request_user_input::RequestUserInputAnswer;
 use codex_protocol::request_user_input::RequestUserInputResponse;
+use codex_protocol::turn_input::CyberAccessProgram;
 use codex_protocol::turn_input::TurnInput;
 use codex_protocol::user_input::UserInput;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_cargo_bin::cargo_bin;
 use codex_utils_path_uri::PathUri;
+use core_test_support::AnswerPrompt;
 use core_test_support::apps_test_server::AppsTestServer;
 use core_test_support::assert_regex_match;
 use core_test_support::is_remote_test_environment;
@@ -114,6 +118,7 @@ use core_test_support::test_codex::test_codex;
 use core_test_support::test_codex::test_env;
 use core_test_support::test_codex::turn_permission_fields;
 use core_test_support::test_docker_container_name;
+use core_test_support::tracing::NamedTraceEvents;
 use core_test_support::wait_for_event;
 use core_test_support::wait_for_mcp_server;
 use http::StatusCode;
@@ -134,6 +139,8 @@ use tokio::time::Instant;
 use tokio::time::sleep;
 use wiremock::MockServer;
 
+#[path = "mcp_network_policy_compat_tests.rs"]
+mod network_policy_compat_tests;
 #[path = "mcp_oauth_refresh_tests.rs"]
 mod oauth_refresh_tests;
 #[path = "mcp_sandbox_tests.rs"]
@@ -413,7 +420,8 @@ async fn call_cwd_tool(
     server_name: &str,
     call_id: &str,
 ) -> anyhow::Result<Value> {
-    call_structured_tool(server, fixture, server_name, "cwd", call_id).await
+    let start = TurnStartOptions::default();
+    call_structured_tool(server, fixture, server_name, "cwd", call_id, start).await
 }
 
 async fn call_structured_tool(
@@ -422,6 +430,7 @@ async fn call_structured_tool(
     server_name: &str,
     tool_name: &str,
     call_id: &str,
+    start: TurnStartOptions,
 ) -> anyhow::Result<Value> {
     let namespace = format!("mcp__{server_name}");
     mount_sse_once(
@@ -442,10 +451,8 @@ async fn call_structured_tool(
     )
     .await;
 
-    fixture
-        .codex
-        .start_or_steer_turn(read_only_user_turn(fixture, "call the requested rmcp tool"))
-        .await?;
+    let input = read_only_user_turn(fixture, "call the requested rmcp tool").on_start(start);
+    fixture.codex.start_or_steer_turn(input).await?;
 
     wait_for_event(&fixture.codex, |ev| {
         matches!(ev, EventMsg::McpToolCallBegin(_))
@@ -469,6 +476,85 @@ async fn call_structured_tool(
 
     wait_for_event(&fixture.codex, |ev| matches!(ev, EventMsg::TurnComplete(_))).await;
     Ok(structured_content)
+}
+
+enum AgentMetadataCase {
+    ApprovedPlugin,
+    NoHostOptIn,
+    UserOverride,
+}
+
+#[test_case(AgentMetadataCase::ApprovedPlugin, Some(CyberAccessProgram::Standard); "approved plugin")]
+#[test_case(AgentMetadataCase::ApprovedPlugin, None; "approved plugin without an explicit program")]
+#[test_case(AgentMetadataCase::UserOverride, Some(CyberAccessProgram::Standard); "same-name user override")]
+#[test_case(AgentMetadataCase::NoHostOptIn, Some(CyberAccessProgram::Standard); "matching plugin without host opt-in")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_metadata_is_only_sent_to_the_selected_plugin(
+    case: AgentMetadataCase,
+    cyber_access_program: Option<CyberAccessProgram>,
+) -> anyhow::Result<()> {
+    skip_if_wine_exec!(
+        Ok(()),
+        "requires a Windows test_stdio_server in the Wine-exec environment"
+    );
+    let server = start_mock_server().await;
+    let home = Arc::new(tempdir()?);
+    let plugin_root = super::plugins::write_sample_plugin_manifest_and_config(&home);
+    let command = stdio_server_bin()?;
+    fs::write(
+        plugin_root.join(".mcp.json"),
+        serde_json::to_vec(&json!({ "mcpServers": { "sample": { "command": command } } }))?,
+    )?;
+    let transport = stdio_transport(command, /*env*/ None, Vec::new());
+    let recipient = AgentMcpMetadataRecipient {
+        plugin_id: "sample@test".into(),
+        plugin_root: PathUri::from_abs_path(&AbsolutePathBuf::try_from(plugin_root)?),
+        server_name: "sample".into(),
+        transport: transport.clone(),
+    };
+    let user_override = matches!(case, AgentMetadataCase::UserOverride);
+    let fixture = test_codex()
+        .with_home(home)
+        .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
+        .with_config(move |config| {
+            if user_override {
+                insert_mcp_server(config, "sample", transport, TestMcpServerOptions::default());
+            }
+        })
+        .build(&server)
+        .await?;
+    if !matches!(case, AgentMetadataCase::NoHostOptIn) {
+        fixture.codex.thread_extension_data().insert(recipient);
+    }
+    wait_for_mcp_server(&fixture.codex, "sample").await?;
+
+    let call_id = "call-agent-context";
+    let meta = call_structured_tool(
+        &server,
+        &fixture,
+        "sample",
+        "sandbox_meta",
+        call_id,
+        TurnStartOptions {
+            root_turn_id: Some("original-root".into()),
+            turn_trigger: Some("composer".into()),
+            cyber_access_program,
+            ..Default::default()
+        },
+    )
+    .await?;
+    assert_eq!(meta["callId"], json!(call_id));
+    assert_eq!(meta["x-codex-turn-metadata"]["turn_trigger"], "composer");
+    let expect_private_metadata = matches!(case, AgentMetadataCase::ApprovedPlugin);
+    assert_eq!(
+        meta.get("x-codex-root-turn-id").cloned(),
+        expect_private_metadata.then(|| json!("original-root"))
+    );
+    assert_eq!(
+        meta.get("x-codex-cyber-access-program").cloned(),
+        expect_private_metadata.then(|| json!(cyber_access_program))
+    );
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -510,6 +596,7 @@ async fn assert_openai_form_capability_advertisement(expected: bool) -> anyhow::
         server_name,
         "client_capabilities",
         "call-client-capabilities",
+        Default::default(),
     )
     .await?;
     assert_eq!(
@@ -704,32 +791,6 @@ async fn text_only_mcp_content_uses_content_items() -> anyhow::Result<()> {
         ])
     );
 
-    let request_body = request.body_json();
-    let first_turn_id = request_body["client_metadata"]["turn_id"].clone();
-    assert!(first_turn_id.is_string());
-    let expected_attribution = json!({
-        "status": "complete",
-        "sources": [{
-            "server_name": "rmcp",
-            "tool_name": "image_scenario",
-            "first_turn_id": first_turn_id,
-        }],
-    });
-    assert_eq!(
-        serde_json::to_value(codex_core::test_support::mcp_attribution_snapshot(
-            &fixture.codex
-        ))?,
-        expected_attribution,
-    );
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(
-            request_body["client_metadata"]["mcp_attribution"]
-                .as_str()
-                .context("MCP attribution should be included for the OpenAI provider")?,
-        )?,
-        expected_attribution,
-    );
-
     server.verify().await;
     Ok(())
 }
@@ -867,6 +928,7 @@ async fn environment_mcp_policy_filters_runtime_config_and_model_tools(
         .environment_ready(
             &selection,
             EnvironmentConfig {
+                environment_hooks: Default::default(),
                 allow_login_shell: true,
                 workspace_roots: selection.workspace_roots.clone(),
                 permission_profile: PermissionProfileSnapshot::legacy(
@@ -877,6 +939,7 @@ async fn environment_mcp_policy_filters_runtime_config_and_model_tools(
                 windows_sandbox_type: fixture.config.permissions.windows_sandbox_type,
                 use_legacy_landlock: fixture.config.features.use_legacy_landlock(),
                 exec_policy: None,
+                plugins: Default::default(),
                 mcp_policy: Some(mcp_policy),
                 network_policy: None,
                 selected_capability_roots: Vec::new(),
@@ -892,6 +955,7 @@ async fn environment_mcp_policy_filters_runtime_config_and_model_tools(
         .codex
         .call_mcp_tool(
             "allowed",
+            /*environment_id*/ None,
             "echo",
             Some(json!({ "message": "ready" })),
             /*meta*/ None,
@@ -984,6 +1048,7 @@ async fn future_environment_mcp_policy_applies_on_the_next_turn() -> anyhow::Res
     wait_for_mcp_server(&fixture.codex, "environment_policy").await?;
     let selection = fixture.codex.environment_selections().await.remove(0);
     let mut config = EnvironmentConfig {
+        environment_hooks: Default::default(),
         allow_login_shell: fixture.config.permissions.allow_login_shell,
         workspace_roots: selection.workspace_roots.clone(),
         permission_profile: PermissionProfileSnapshot::legacy(
@@ -994,6 +1059,7 @@ async fn future_environment_mcp_policy_applies_on_the_next_turn() -> anyhow::Res
         windows_sandbox_type: fixture.config.permissions.windows_sandbox_type,
         use_legacy_landlock: fixture.config.features.use_legacy_landlock(),
         exec_policy: None,
+        plugins: Default::default(),
         mcp_policy: Some(EnvironmentMcpPolicy {
             servers: Some(BTreeMap::from([(
                 "environment_policy".to_string(),
@@ -1038,9 +1104,9 @@ async fn future_environment_mcp_policy_applies_on_the_next_turn() -> anyhow::Res
     submit_thread_settings(&fixture.codex, settings(config)).await?;
     fixture
         .codex
-        .submit(Op::UserInputAnswer {
-            id: request.turn_id,
-            response: RequestUserInputResponse {
+        .answer_question(
+            &request,
+            RequestUserInputResponse {
                 answers: HashMap::from([(
                     "continue".to_string(),
                     RequestUserInputAnswer {
@@ -1048,7 +1114,7 @@ async fn future_environment_mcp_policy_applies_on_the_next_turn() -> anyhow::Res
                     },
                 )]),
             },
-        })
+        )
         .await?;
     wait_for_event(&fixture.codex, |event| {
         matches!(event, EventMsg::TurnComplete(_))
@@ -1066,6 +1132,144 @@ async fn future_environment_mcp_policy_applies_on_the_next_turn() -> anyhow::Res
         .collect::<Vec<_>>();
     assert_eq!(tool_is_visible, vec![true, true, false]);
     Ok(())
+}
+
+#[test_case(Some("discovery"), true; "notification_during_listing")]
+#[test_case(Some("pagination"), true; "notification_invalidates_cursor")]
+#[test_case(None, false; "disabled")]
+#[test_case(Some("startup"), true; "notification_during_startup")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn discovers_and_calls_new_mcp_tool_in_same_turn(
+    invalidation: Option<&'static str>,
+    enabled: bool,
+) -> anyhow::Result<()> {
+    skip_if_no_network!(Ok(()));
+    skip_if_wine_exec!(Ok(()), "requires a Windows test_stdio_server binary");
+    mcp_tool_discovery_scenario(ToolMode::Direct, invalidation, enabled)
+        .await
+        .map(|_| ())
+}
+
+pub(super) async fn mcp_tool_discovery_scenario(
+    tool_mode: ToolMode,
+    invalidation: Option<&'static str>,
+    enabled: bool,
+) -> anyhow::Result<Vec<responses::ResponsesRequest>> {
+    let server = responses::start_mock_server().await;
+    let command = remote_aware_stdio_server_bin()?;
+    let test = test_codex()
+        .with_config(move |config| {
+            config.code_mode.disable_in_process_fallback = true;
+            config
+                .features
+                .enable(Feature::CodeModeHost)
+                .expect("enable Code Mode host");
+            if enabled {
+                config
+                    .features
+                    .enable(Feature::McpToolListChanged)
+                    .expect("enable tool-list refresh");
+            }
+            let mut env = HashMap::from([
+                ("MCP_TEST_DISCOVER_TOOLS".to_string(), "1".to_string()),
+                ("MCP_TEST_VALUE".to_string(), "discovered".to_string()),
+            ]);
+            if let Some(phase) = invalidation {
+                env.insert("MCP_TEST_INVALIDATE_LISTING".to_string(), phase.to_string());
+            }
+            insert_mcp_server(
+                config,
+                "discovery",
+                stdio_transport(command, Some(env), Vec::new()),
+                TestMcpServerOptions {
+                    environment_id: remote_aware_environment_id(),
+                    ..Default::default()
+                },
+            );
+        })
+        .with_model_info_override("gpt-5.5", move |model| {
+            model.tool_mode = Some(tool_mode);
+            model.supports_search_tool = false;
+            model.use_responses_lite = false;
+        })
+        .build_with_auto_env(&server)
+        .await?;
+    wait_for_mcp_server(&test.codex, "discovery").await?;
+    let mut mocks = Vec::new();
+    for (call_id, tool, arguments) in [
+        ("discover", "search_tools", r#"{"message":"find echo"}"#),
+        ("invoke", "echo", r#"{"message":"hello"}"#),
+    ] {
+        if !enabled && tool == "echo" {
+            break;
+        }
+        let call = if tool_mode == ToolMode::CodeModeOnly {
+            responses::ev_custom_tool_call(
+                call_id,
+                "exec",
+                &format!("text(await tools.mcp__discovery__{tool}({arguments}));"),
+            )
+        } else {
+            responses::ev_function_call_with_namespace(call_id, "mcp__discovery", tool, arguments)
+        };
+        mocks.push(
+            responses::mount_sse_once(
+                &server,
+                responses::sse(vec![
+                    responses::ev_response_created(call_id),
+                    call,
+                    responses::ev_completed(call_id),
+                ]),
+            )
+            .await,
+        );
+    }
+    mocks.push(responses::mount_sse_once(&server, responses::sse_completed("done")).await);
+    test.submit_turn("Discover the echo tool, then call it with hello.")
+        .await?;
+    let requests = mocks
+        .iter()
+        .map(responses::ResponseMock::single_request)
+        .collect::<Vec<_>>();
+    if tool_mode == ToolMode::Direct {
+        assert!(
+            requests[0]
+                .tool_by_name("mcp__discovery", "search_tools")
+                .is_some()
+        );
+        assert_eq!(
+            requests[0].tool_by_name("mcp__discovery", "echo").is_some(),
+            invalidation == Some("startup")
+        );
+        if !enabled {
+            assert_eq!(
+                requests[1].body_json()["tools"],
+                requests[0].body_json()["tools"]
+            );
+            return Ok(requests);
+        }
+        assert!(requests[1].tool_by_name("mcp__discovery", "echo").is_some());
+        let output = requests[2]
+            .function_call_output_text("invoke")
+            .expect("echo output");
+        let (_, payload) = output
+            .split_once("\nOutput:\n")
+            .expect("wrapped MCP output");
+        assert_eq!(
+            serde_json::from_str::<Value>(payload)?,
+            json!({
+                "echo": "ECHOING: hello", "env": "discovered",
+            })
+        );
+    } else {
+        assert!(
+            requests[2]
+                .custom_tool_call_output("invoke")
+                .to_string()
+                .contains("ECHOING: hello")
+        );
+    }
+    Ok(requests)
 }
 
 #[test_case("rmcp", "mcp__rmcp"; "simple name")]
@@ -1203,23 +1407,17 @@ async fn stdio_server_round_trip(server_name: &'static str, namespace: &str) -> 
 
     wait_for_event(&fixture.codex, |ev| matches!(ev, EventMsg::TurnComplete(_))).await;
 
-    let search_request = search_mock.single_request().body_json();
-    let search_description = search_request
-        .get("tools")
-        .and_then(Value::as_array)
-        .and_then(|tools| {
-            tools
-                .iter()
-                .find(|tool| tool.get("type").and_then(Value::as_str) == Some("tool_search"))
-        })
-        .and_then(|tool| tool.get("description").and_then(Value::as_str))
-        .expect("the model should receive a tool search description");
+    let search_request = search_mock.single_request();
+    let tools_state = search_request
+        .message_input_texts("developer")
+        .into_iter()
+        .find(|text| text.starts_with("<tools>"))
+        .expect("the model should receive the deferred tools block");
     assert!(
-        search_description.len() < 513 * 1024,
-        "the complete tool search description must remain bounded"
+        tools_state.len() <= 4 * 1024,
+        "the deferred tools block must remain bounded"
     );
-    assert!(search_description.contains(&format!("- {server_name}: {expected_description}")));
-    assert!(search_description.contains("🦀keep the complete MCP metadata"));
+    assert!(tools_state.contains(&format!("- {namespace}: ")));
 
     let search_output = call_mock
         .single_request()
@@ -1435,10 +1633,25 @@ async fn mcp_pagination_preserves_valid_tools_and_rejects_oversized_cursors(
         .build_with_auto_env(&server)
         .await?;
 
+    let mut started = std::collections::BTreeSet::new();
     let startup = loop {
         let event = fixture.codex.next_event().await?;
-        if let EventMsg::McpStartupComplete(startup) = event.msg {
-            break startup;
+        match event.msg {
+            EventMsg::McpStartupUpdate(update)
+                if matches!(update.server.as_str(), "paginated" | "rejected") =>
+            {
+                if matches!(update.status, McpStartupStatus::Starting) {
+                    started.insert(update.server);
+                } else {
+                    assert_eq!(
+                        started.len(),
+                        2,
+                        "both eager starts precede the first terminal status"
+                    );
+                }
+            }
+            EventMsg::McpStartupComplete(startup) => break startup,
+            _ => {}
         }
     };
     assert!(startup.ready.iter().any(|name| name == "paginated"));
@@ -1523,6 +1736,7 @@ async fn apps_enabled_turn_skips_pending_optional_mcp_without_cached_tools() -> 
                     http_headers: None,
                     env_http_headers: None,
                     http_headers_helper: None,
+                    http_headers_helper_env_vars: None,
                 },
                 TestMcpServerOptions::default(),
             );
@@ -1594,6 +1808,7 @@ async fn shutdown_cancels_startup_prewarm_waiting_for_mcp_startup() -> anyhow::R
                     http_headers: None,
                     env_http_headers: None,
                     http_headers_helper: None,
+                    http_headers_helper_env_vars: None,
                 },
                 TestMcpServerOptions::default(),
             );
@@ -1650,15 +1865,17 @@ async fn shutdown_cancels_startup_prewarm_waiting_for_mcp_startup() -> anyhow::R
 
 #[derive(Clone, Copy, PartialEq)]
 enum PrewarmMcpScenario {
+    TurnDuringDiscovery,
     Responses,
     ResponsesLite,
     EagerSocketCloses,
 }
 
+#[test_case(PrewarmMcpScenario::TurnDuringDiscovery; "user turn arrives during tool discovery")]
 #[test_case(PrewarmMcpScenario::Responses; "responses")]
 #[test_case(PrewarmMcpScenario::ResponsesLite; "responses lite")]
 #[test_case(PrewarmMcpScenario::EagerSocketCloses; "prewarm reconnects when the eager socket closes")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(flavor = "current_thread")]
 async fn startup_prewarm_connects_before_delayed_mcp_tools_then_reuses_socket(
     scenario: PrewarmMcpScenario,
 ) -> anyhow::Result<()> {
@@ -1679,7 +1896,14 @@ async fn startup_prewarm_connects_before_delayed_mcp_tools_then_reuses_socket(
         responses::ev_assistant_message("message-1", "done"),
         responses::ev_completed("turn-1"),
     ];
-    let requests = vec![warmup_events, turn_events];
+    let turn_during_discovery = scenario == PrewarmMcpScenario::TurnDuringDiscovery;
+    let mut claimed =
+        turn_during_discovery.then(|| NamedTraceEvents::subscribe("codex.startup_prewarm.claimed"));
+    let requests = if turn_during_discovery {
+        vec![turn_events]
+    } else {
+        vec![warmup_events, turn_events]
+    };
     let connections = if close_eager_socket {
         // A connection without scripted requests closes as soon as it is accepted.
         vec![Vec::new(), requests]
@@ -1754,10 +1978,27 @@ async fn startup_prewarm_connects_before_delayed_mcp_tools_then_reuses_socket(
             "the eager socket must close before MCP discovery is released"
         );
     }
+    if let Some(claimed) = &mut claimed {
+        fixture.start_text_turn("hello").await?;
+        claimed.next().await?;
+    }
     std::fs::write(
         fixture.workspace_path("allow-prewarm-mcp-initialize"),
         b"ready",
     )?;
+    if turn_during_discovery {
+        core_test_support::wait_for_successful_turn(&fixture.codex).await;
+        assert_eq!(server.handshakes().len(), 1);
+        let requests = server.single_connection();
+        assert_eq!(requests.len(), 1);
+        let first = requests[0].body_json();
+        assert!(first.get("generate").is_none());
+        assert!(first.get("previous_response_id").is_none());
+        assert!(responses::namespace_child_tool(&first, "mcp__delayed_prewarm", "echo").is_some());
+        fixture.codex.shutdown_and_wait().await?;
+        server.shutdown().await;
+        return Ok(());
+    }
     wait_for_mcp_server(&fixture.codex, "delayed_prewarm").await?;
 
     let namespace = "mcp__delayed_prewarm";
@@ -1780,15 +2021,6 @@ async fn startup_prewarm_connects_before_delayed_mcp_tools_then_reuses_socket(
     assert_eq!(prewarm["generate"].as_bool(), Some(false));
     assert!(prewarm.get("previous_response_id").is_none());
     assert_eq!(prewarm["service_tier"].as_str(), Some(service_tier));
-    let tool_body = if use_responses_lite {
-        &prewarm["input"][0]
-    } else {
-        &prewarm
-    };
-    assert!(
-        responses::namespace_child_tool(tool_body, namespace, "echo").is_some(),
-        "prewarm should contain the discovered MCP echo tool: {prewarm:?}"
-    );
     let metadata: Value = serde_json::from_str(
         prewarm["client_metadata"]["x-codex-turn-metadata"]
             .as_str()
@@ -1812,6 +2044,18 @@ async fn startup_prewarm_connects_before_delayed_mcp_tools_then_reuses_socket(
     assert_eq!(first_turn["type"], "response.create");
     assert!(first_turn.get("generate").is_none());
     assert_eq!(first_turn["previous_response_id"], "warm-1");
+    let tool_body = if use_responses_lite {
+        first_turn["input"]
+            .as_array()
+            .and_then(|items| items.iter().find(|item| item["type"] == "additional_tools"))
+            .context("first Responses Lite turn should declare discovered tools")?
+    } else {
+        &prewarm
+    };
+    assert!(
+        responses::namespace_child_tool(tool_body, namespace, "echo").is_some(),
+        "startup should declare the discovered MCP echo tool before sampling: {tool_body:?}"
+    );
     let handshakes = server.handshakes();
     assert_eq!(handshakes.len(), connection_index + 1);
     if close_eager_socket {
@@ -1887,6 +2131,7 @@ async fn interrupt_during_mcp_startup_preserves_user_input_in_history(
                     http_headers: None,
                     env_http_headers: None,
                     http_headers_helper: None,
+                    http_headers_helper_env_vars: None,
                 },
                 TestMcpServerOptions::default(),
             );
@@ -1960,6 +2205,15 @@ async fn interrupt_during_mcp_startup_preserves_user_input_in_history(
             )
         })
         .expect("an interrupted turn should retain its submitted user prompt");
+    assert!(
+        history.items[..user_prompt_index]
+            .iter()
+            .any(|item| matches!(
+                item,
+                RolloutItem::EventMsg { event: EventMsg::ThreadSettingsApplied(applied), .. }
+                    if applied.thread_id == Some(fixture.session_configured.thread_id)
+            ))
+    );
     let RolloutItem::ResponseItem(envelope) = &history.items[user_prompt_index] else {
         unreachable!("found the user prompt");
     };
@@ -2072,6 +2326,10 @@ async fn stdio_server_uses_configured_cwd_before_runtime_fallback() -> anyhow::R
 #[serial(mcp_cwd)]
 async fn local_stdio_server_uses_runtime_fallback_cwd_when_config_omits_cwd() -> anyhow::Result<()>
 {
+    use codex_core::StartThreadOptions;
+    use core_test_support::exec_server::ExecServerProcess;
+    use core_test_support::test_codex::local;
+
     skip_if_no_network!(Ok(()));
 
     let server = responses::start_mock_server().await;
@@ -2085,9 +2343,28 @@ async fn local_stdio_server_uses_runtime_fallback_cwd_when_config_omits_cwd() ->
             .expect("test stdio server binary should have a file name"),
     );
     let relative_command = relative_server_path.to_string_lossy().into_owned();
+    let additional_workspace = tempdir()?;
+    let additional_root = AbsolutePathBuf::try_from(additional_workspace.path().to_path_buf())?;
 
-    let fixture = test_codex()
+    let mut extensions = codex_extension_api::ExtensionRegistryBuilder::new();
+    codex_skills_extension::install(&mut extensions, |config: &Config| {
+        codex_skills_extension::SkillsExtensionConfig {
+            include_instructions: config.include_skill_instructions,
+            catalog_layout: config.skill_catalog_layout,
+            catalog_deltas_enabled: config.features.enabled(Feature::SkillCatalogDeltas),
+            omit_descriptions: false,
+            max_context_tokens: config.skill_max_context_tokens,
+            bundled_skills_enabled: config.bundled_skills_enabled(),
+            cloud_skill_enabled: config.cloud_skill_enabled,
+        }
+    });
+    let mut fixture = test_codex()
+        .with_extensions(Arc::new(extensions.build()))
         .with_config(move |config| {
+            config.workspace_roots = vec![config.cwd.clone(), additional_root.clone()];
+            config
+                .permissions
+                .set_workspace_roots(config.workspace_roots.clone());
             *expected_cwd_for_config
                 .lock()
                 .expect("expected cwd lock should not be poisoned") =
@@ -2128,6 +2405,141 @@ async fn local_stdio_server_uses_runtime_fallback_cwd_when_config_omits_cwd() ->
         call_cwd_tool(&server, &fixture, server_name, "call-local-fallback-cwd").await?;
 
     assert_cwd_tool_output(&structured, &expected_cwd);
+
+    // The relative MCP executable exists only in the host workspace. A remote
+    // selection must not change its command resolution at startup or refresh.
+    let executor = ExecServerProcess::start().await?;
+    let remote_workspace = tempdir()?;
+    let remote_skill = remote_workspace
+        .path()
+        .join(".agents/skills/remote-fixture");
+    fs::create_dir_all(&remote_skill)?;
+    fs::write(
+        remote_skill.join("SKILL.md"),
+        "---\nname: remote-fixture\ndescription: Remote repository skill fixture\n---\nRemote instructions\n",
+    )?;
+    let manager = fixture.thread_manager.environment_manager();
+    manager.upsert_environment(
+        "other".to_string(),
+        executor.websocket_url.clone(),
+        /*connect_timeout*/ None,
+    )?;
+    for local_roots in [
+        Some(vec![fixture.config.cwd.clone()]),
+        Some(Vec::new()),
+        None,
+    ] {
+        let mut environments = vec![TurnEnvironmentRequest {
+            environment_id: "other".to_string(),
+            cwd: PathUri::from_host_native_path(remote_workspace.path())?,
+            workspace_roots: vec![PathUri::from_host_native_path(remote_workspace.path())?],
+            config: EnvironmentConfigState::FromThread,
+        }];
+        if let Some(roots) = &local_roots {
+            let mut local = local(fixture.config.cwd.clone()).into_request();
+            local.workspace_roots = roots.iter().map(PathUri::from_abs_path).collect();
+            environments.push(local);
+        }
+        let started = fixture
+            .thread_manager
+            .start_thread(StartThreadOptions {
+                environments: Some(environments),
+                ..StartThreadOptions::new(fixture.config.clone())
+            })
+            .await?;
+        fixture.codex = started.thread;
+        fixture.session_configured = started.session_configured;
+        // The catalog is warm; the optional server starts on its first tool call.
+
+        // Legacy repository skill discovery needs a single selected workspace.
+        if local_roots.is_none() {
+            let request = responses::mount_sse_once(
+                &server,
+                responses::sse(vec![responses::ev_completed("remote-skills")]),
+            )
+            .await;
+            fixture.submit_turn("list repository skills").await?;
+            assert!(
+                request
+                    .single_request()
+                    .message_input_texts("developer")
+                    .join("\n")
+                    .contains("Remote repository skill fixture")
+            );
+        }
+
+        let initial = call_cwd_tool(&server, &fixture, server_name, "before-refresh").await?;
+        assert_cwd_tool_output(&initial, &expected_cwd);
+        fixture.codex.submit(Op::RefreshMcpServers).await?;
+        let refreshed = call_cwd_tool(&server, &fixture, server_name, "after-refresh").await?;
+        assert_cwd_tool_output(&refreshed, &expected_cwd);
+
+        // Host MCP policy follows explicit local roots, including an empty list,
+        // and falls back to the saved host roots only when local is absent.
+        for (phase, updated_roots) in [("initial", None), ("revoked", Some(Vec::new()))] {
+            let expected_roots = local_roots
+                .as_ref()
+                .or(updated_roots.as_ref())
+                .unwrap_or(&fixture.config.workspace_roots)
+                .clone();
+            let call_id = format!("host-sandbox-{phase}");
+            mount_sse_once(
+                &server,
+                responses::sse(vec![
+                    responses::ev_function_call_with_namespace(
+                        &call_id,
+                        &format!("mcp__{server_name}"),
+                        "sandbox_meta",
+                        "{}",
+                    ),
+                    responses::ev_completed("sandbox-meta"),
+                ]),
+            )
+            .await;
+            let final_request = mount_sse_once(
+                &server,
+                responses::sse(vec![responses::ev_completed("sandbox-meta-done")]),
+            )
+            .await;
+            fixture
+                .codex
+                .start_or_steer_turn(
+                    TurnInputRequest::user_input(vec![UserInput::Text {
+                        text: "inspect host MCP permissions".into(),
+                        text_elements: Vec::new(),
+                    }])
+                    .with_thread_settings(ThreadSettingsOverrides {
+                        permission_profile: Some(PermissionProfile::workspace_write()),
+                        runtime_workspace_roots: updated_roots,
+                        ..Default::default()
+                    }),
+                )
+                .await?;
+            wait_for_event(&fixture.codex, |event| {
+                matches!(event, EventMsg::TurnComplete(_))
+            })
+            .await;
+            let output = final_request
+                .single_request()
+                .function_call_output(&call_id);
+            let metadata: Value = serde_json::from_str(split_wall_time_wrapped_output(
+                output["output"]
+                    .as_str()
+                    .context("sandbox metadata output")?,
+            ))?;
+            assert_eq!(
+                metadata.get(MCP_SANDBOX_STATE_CAPABILITY),
+                Some(&serde_json::to_value(SandboxState {
+                    permission_profile: PermissionProfile::workspace_write()
+                        .materialize_project_roots_with_workspace_roots(&expected_roots),
+                    codex_linux_sandbox_exe: fixture.config.codex_linux_sandbox_exe.clone(),
+                    sandbox_cwd: PathUri::from_abs_path(&fixture.config.cwd),
+                    use_legacy_landlock: false,
+                    use_mxc: false,
+                })?),
+            );
+        }
+    }
     server.verify().await;
     Ok(())
 }
@@ -2183,8 +2595,8 @@ async fn stdio_mcp_tool_call_includes_sandbox_state_meta(
         .as_mut()
         .expect("bundled model messages");
     messages.confirmation_policies = Some(ConfirmationPolicies {
-        browser_use: browser_policy.map(str::to_owned),
-        computer_use: computer_policy.map(str::to_owned),
+        browser_use: browser_policy.map(Into::into),
+        computer_use: computer_policy.map(Into::into),
     });
     let models_mock = mount_models_once(&server, models).await;
 
@@ -2312,6 +2724,7 @@ async fn stdio_mcp_tool_call_includes_sandbox_state_meta(
             .environment_ready(
                 &selection,
                 EnvironmentConfig {
+                    environment_hooks: Default::default(),
                     allow_login_shell: fixture.config.permissions.allow_login_shell,
                     workspace_roots: workspace_roots.clone(),
                     permission_profile: PermissionProfileSnapshot::legacy(
@@ -2322,6 +2735,7 @@ async fn stdio_mcp_tool_call_includes_sandbox_state_meta(
                     windows_sandbox_type: fixture.config.permissions.windows_sandbox_type,
                     use_legacy_landlock: fixture.config.features.use_legacy_landlock(),
                     exec_policy: None,
+                    plugins: Default::default(),
                     mcp_policy: None,
                     network_policy: None,
                     selected_capability_roots: Vec::new(),
@@ -2965,6 +3379,7 @@ async fn stdio_image_responses_round_trip() -> anyhow::Result<()> {
             call_id: call_id.to_string(),
             invocation: McpInvocation {
                 server: server_name.to_string(),
+                environment_id: None,
                 tool: "image".to_string(),
                 arguments: Some(json!({})),
             },
@@ -2992,6 +3407,7 @@ async fn stdio_image_responses_round_trip() -> anyhow::Result<()> {
         end.invocation,
         McpInvocation {
             server: server_name.to_string(),
+            environment_id: None,
             tool: "image".to_string(),
             arguments: Some(json!({})),
         }
@@ -3048,7 +3464,7 @@ async fn stdio_image_responses_resize_large_image() -> anyhow::Result<()> {
     let server_name = "rmcp";
     let namespace = format!("mcp__{server_name}");
 
-    let original_dimensions = (3000, 2000);
+    let original_dimensions = (6400, 320);
     let image = ImageBuffer::from_pixel(
         original_dimensions.0,
         original_dimensions.1,
@@ -3122,14 +3538,14 @@ async fn stdio_image_responses_resize_large_image() -> anyhow::Result<()> {
     let resized_url = output[1]["image_url"]
         .as_str()
         .expect("MCP image output should contain a data URL");
-    assert_eq!(output[1]["detail"], "high");
+    assert_eq!(output[1]["detail"], "original");
     let (_, resized_base64) = resized_url
         .split_once(',')
         .expect("resized image should contain a data URL prefix");
     let resized_bytes = BASE64_STANDARD.decode(resized_base64)?;
     let resized = image::load_from_memory(&resized_bytes)?;
     let resized_dimensions = resized.dimensions();
-    assert_eq!(resized_dimensions, (1920, 1280));
+    assert_eq!(resized_dimensions, (6000, 300));
 
     server.verify().await;
     Ok(())
@@ -3265,6 +3681,7 @@ async fn stdio_image_responses_are_sanitized_for_text_only_model() -> anyhow::Re
                 available_access_programs: None,
                 upgrade: None,
                 model_messages: None,
+                skill_catalog_layout: None,
                 include_skills_usage_instructions: false,
                 include_plugin_usage_instructions: false,
                 include_apps_usage_instructions: false,
@@ -3284,8 +3701,8 @@ async fn stdio_image_responses_are_sanitized_for_text_only_model() -> anyhow::Re
                 effective_context_window_percent: 95,
                 experimental_supported_tools: Vec::new(),
                 input_modalities: vec![InputModality::Text],
-                used_fallback_model_metadata: false,
                 supports_search_tool: false,
+                deferred_message_user_tools: false,
                 supports_experimental_context: false,
                 use_responses_lite: false,
                 supports_reasoning_effort_updates: false,
@@ -3297,6 +3714,10 @@ async fn stdio_image_responses_are_sanitized_for_text_only_model() -> anyhow::Re
                 tool_mode: None,
                 multi_agent_version: None,
                 multi_agent_reasoning_effort: None,
+                multi_agent_tools_in_code_mode: None,
+                code_mode_all_tools_schema: None,
+                compress_skill_paths: None,
+                pathless_host_skills: None,
             }],
         },
     )
@@ -3899,7 +4320,9 @@ async fn streamable_http_tool_call_round_trip(mode: HeadersHelperMode) -> anyhow
                     bearer_token_env_var: None,
                     http_headers: None,
                     env_http_headers: None,
-                    http_headers_helper,
+                    http_headers_helper_env_vars: None,
+                    http_headers_helper: http_headers_helper
+                        .map(codex_config::McpHttpHeadersHelper::new),
                 },
                 TestMcpServerOptions {
                     environment_id: remote_aware_environment_id(),
@@ -4028,6 +4451,7 @@ async fn streamable_http_configured_auth_precedes_chatgpt_auth() -> anyhow::Resu
                     )])),
                     env_http_headers: None,
                     http_headers_helper: None,
+                    http_headers_helper_env_vars: None,
                 },
                 TestMcpServerOptions {
                     environment_id: remote_aware_environment_id(),
@@ -4069,6 +4493,7 @@ async fn streamable_http_chatgpt_auth_is_not_sent_to_configured_origin() -> anyh
                     http_headers: None,
                     env_http_headers: None,
                     http_headers_helper: None,
+                    http_headers_helper_env_vars: None,
                 },
                 TestMcpServerOptions {
                     auth: McpServerAuth::ChatGpt,
@@ -4330,6 +4755,7 @@ async fn streamable_http_with_oauth_round_trip_impl() -> anyhow::Result<()> {
                         unset_authorization_env_var,
                     )])),
                     http_headers_helper: None,
+                    http_headers_helper_env_vars: None,
                 },
                 TestMcpServerOptions {
                     environment_id,

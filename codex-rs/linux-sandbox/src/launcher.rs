@@ -15,10 +15,11 @@ use codex_protocol::permissions::FileSystemSandboxPolicy;
 use codex_sandboxing::find_system_bwrap_in_path;
 use codex_utils_absolute_path::AbsolutePathBuf;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 enum BubblewrapLauncher {
     System(SystemBwrapLauncher),
     Bundled(BundledBwrapLauncher),
+    Sealed(File),
     Unavailable,
 }
 
@@ -26,19 +27,23 @@ enum BubblewrapLauncher {
 struct SystemBwrapLauncher {
     program: AbsolutePathBuf,
     supports_argv0: bool,
-    supports_ro_bind_fd: bool,
+    supports_fd_binds: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SystemBwrapCapabilities {
     supports_argv0: bool,
     supports_perms: bool,
-    supports_ro_bind_fd: bool,
+    supports_fd_binds: bool,
 }
 
 static LAUNCHER: OnceLock<BubblewrapLauncher> = OnceLock::new();
 
-pub(crate) fn exec_bwrap(mut argv: Vec<String>, preserved_files: Vec<File>) -> ! {
+pub(crate) fn exec_bwrap(
+    mut argv: Vec<String>,
+    preserved_files: Vec<File>,
+    transparent_tcp: bool,
+) -> ! {
     if argv
         .iter()
         .take_while(|arg| arg.as_str() != "--")
@@ -49,13 +54,18 @@ pub(crate) fn exec_bwrap(mut argv: Vec<String>, preserved_files: Vec<File>) -> !
 
     match preferred_bwrap_launcher() {
         BubblewrapLauncher::System(launcher) => {
-            if !launcher.supports_ro_bind_fd {
+            if !launcher.supports_fd_binds {
                 translate_legacy_bwrap_fd_mounts(&mut argv)
                     .unwrap_or_else(|error| panic!("invalid legacy bubblewrap fd mount: {error}"));
             }
-            exec_system_bwrap(&launcher.program, argv, preserved_files)
+            make_files_inheritable(&preserved_files);
+            if transparent_tcp {
+                crate::tcp_net_setup::exec_setup(launcher.program.as_path(), &argv[1..]);
+            }
+            exec_system_bwrap(&launcher.program, argv)
         }
         BubblewrapLauncher::Bundled(launcher) => launcher.exec(argv, preserved_files),
+        BubblewrapLauncher::Sealed(file) => bundled_bwrap::exec_file(file, argv, preserved_files),
         BubblewrapLauncher::Unavailable => {
             panic!(
                 "bubblewrap is unavailable: no system bwrap was found on PATH and no bundled \
@@ -75,41 +85,46 @@ fn translate_legacy_bwrap_fd_mounts(argv: &mut Vec<String>) -> Result<(), String
     let mut argument_index = 0;
 
     while argument_index < command_separator {
-        if argv[argument_index] != "--ro-bind-fd" {
-            argument_index += 1;
-            continue;
-        }
+        let fd_flag = argv[argument_index].as_str();
+        let flag = match fd_flag {
+            "--bind-fd" => "--bind",
+            "--ro-bind-fd" => "--ro-bind",
+            _ => {
+                argument_index += 1;
+                continue;
+            }
+        };
 
         let fd_argument = argv
             .get(argument_index + 1)
             .filter(|_| argument_index + 1 < command_separator)
-            .ok_or_else(|| "--ro-bind-fd is missing its file descriptor".to_string())?;
+            .ok_or_else(|| format!("{fd_flag} is missing its file descriptor"))?;
         let fd = fd_argument
             .parse::<libc::c_int>()
-            .map_err(|_| format!("invalid --ro-bind-fd file descriptor: {fd_argument}"))?;
+            .map_err(|_| format!("invalid {fd_flag} file descriptor: {fd_argument}"))?;
         if fd <= libc::STDERR_FILENO {
             return Err(format!(
-                "--ro-bind-fd file descriptor must not use standard descriptors: {fd}"
+                "{fd_flag} file descriptor must not use standard descriptors: {fd}"
             ));
         }
         if verified_fds.contains(&fd) {
-            return Err(format!("duplicate --ro-bind-fd file descriptor: {fd}"));
+            return Err(format!("duplicate {fd_flag} file descriptor: {fd}"));
         }
 
         let destination = argv
             .get(argument_index + 2)
             .filter(|_| argument_index + 2 < command_separator)
-            .ok_or_else(|| "--ro-bind-fd is missing its mount destination".to_string())?;
+            .ok_or_else(|| format!("{fd_flag} is missing its mount destination"))?;
         if !Path::new(destination).is_absolute() {
             return Err(format!(
-                "--ro-bind-fd mount destination must be absolute: {destination}"
+                "{fd_flag} mount destination must be absolute: {destination}"
             ));
         }
 
         verification_args.push("--verify-fd-mount".to_string());
         verification_args.push(format!("{fd}:{destination}"));
         verified_fds.push(fd);
-        argv[argument_index] = "--ro-bind".to_string();
+        argv[argument_index] = flag.to_string();
         argv[argument_index + 1] = format!("/proc/self/fd/{fd}");
         argument_index += 3;
     }
@@ -132,19 +147,48 @@ fn translate_legacy_bwrap_fd_mounts(argv: &mut Vec<String>) -> Result<(), String
     Ok(())
 }
 
+pub(crate) enum FdMountSupport {
+    AllowLegacy,
+    RequireNative,
+}
+
 pub(crate) fn initialize_bwrap_launcher(
     file_system_policy: &FileSystemSandboxPolicy,
     sandbox_policy_cwd: &Path,
+    require_system: bool,
+    bundled: Option<File>,
+    require_sealed_bundle: bool,
+    bundled_bwrap_rejected: bool,
+    fd_mounts: FdMountSupport,
 ) {
     LAUNCHER.get_or_init(|| {
         if let Some(path) = find_system_bwrap_in_path(file_system_policy, sandbox_policy_cwd)
             && let Some(launcher) = system_bwrap_launcher_for_path(&path)
+            && (launcher.supports_fd_binds || matches!(fd_mounts, FdMountSupport::AllowLegacy))
         {
             return BubblewrapLauncher::System(launcher);
         }
 
+        if require_system {
+            panic!("transparent TCP requires a supported distro bubblewrap on PATH");
+        }
+        if require_sealed_bundle {
+            let Some(bundled) = bundled else {
+                if bundled_bwrap_rejected {
+                    eprintln!("bundled bubblewrap digest mismatch");
+                    std::process::exit(
+                        crate::BUNDLED_BWRAP_DIGEST_VERIFICATION_FAILURE_EXIT_CODE,
+                    );
+                }
+                panic!("no supported system bubblewrap and no verified sealed copy of bundled bubblewrap");
+            };
+            return BubblewrapLauncher::Sealed(bundled);
+        }
         match bundled_bwrap::launcher() {
             Some(launcher) => BubblewrapLauncher::Bundled(launcher),
+            None if matches!(fd_mounts, FdMountSupport::RequireNative) => {
+                panic!("credential projection requires bubblewrap with native descriptor mounts")
+            }
             None => BubblewrapLauncher::Unavailable,
         }
     });
@@ -171,7 +215,7 @@ fn system_bwrap_launcher_for_path_with_probe(
     let Some(SystemBwrapCapabilities {
         supports_argv0,
         supports_perms: true,
-        supports_ro_bind_fd,
+        supports_fd_binds,
     }) = system_bwrap_capabilities(system_bwrap_path)
     else {
         return None;
@@ -186,14 +230,16 @@ fn system_bwrap_launcher_for_path_with_probe(
     Some(SystemBwrapLauncher {
         program: system_bwrap_path,
         supports_argv0,
-        supports_ro_bind_fd,
+        supports_fd_binds,
     })
 }
 
 pub(crate) fn preferred_bwrap_supports_argv0() -> bool {
     match preferred_bwrap_launcher() {
         BubblewrapLauncher::System(launcher) => launcher.supports_argv0,
-        BubblewrapLauncher::Bundled(_) | BubblewrapLauncher::Unavailable => true,
+        BubblewrapLauncher::Bundled(_)
+        | BubblewrapLauncher::Sealed(_)
+        | BubblewrapLauncher::Unavailable => true,
     }
 }
 
@@ -215,18 +261,13 @@ fn system_bwrap_capabilities(system_bwrap_path: &Path) -> Option<SystemBwrapCapa
     Some(SystemBwrapCapabilities {
         supports_argv0: stdout.contains("--argv0") || stderr.contains("--argv0"),
         supports_perms: stdout.contains("--perms") || stderr.contains("--perms"),
-        supports_ro_bind_fd: stdout.contains("--ro-bind-fd") || stderr.contains("--ro-bind-fd"),
+        supports_fd_binds: ["--bind-fd", "--ro-bind-fd"]
+            .iter()
+            .all(|flag| stdout.contains(flag) || stderr.contains(flag)),
     })
 }
 
-fn exec_system_bwrap(
-    program: &AbsolutePathBuf,
-    argv: Vec<String>,
-    preserved_files: Vec<File>,
-) -> ! {
-    // System bwrap runs across an exec boundary, so preserved fds must survive exec.
-    make_files_inheritable(&preserved_files);
-
+fn exec_system_bwrap(program: &AbsolutePathBuf, argv: Vec<String>) -> ! {
     let program_path = program.as_path().display().to_string();
     let program = CString::new(program.as_path().as_os_str().as_bytes())
         .unwrap_or_else(|err| panic!("invalid system bubblewrap path: {err}"));
@@ -248,226 +289,5 @@ fn exec_system_bwrap(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use pretty_assertions::assert_eq;
-    use tempfile::NamedTempFile;
-
-    #[test]
-    fn prefers_system_bwrap_when_help_lists_argv0() {
-        let fake_bwrap = NamedTempFile::new().expect("temp file");
-        let fake_bwrap_path = fake_bwrap.path();
-        let expected = AbsolutePathBuf::from_absolute_path(fake_bwrap_path).expect("absolute");
-
-        assert_eq!(
-            system_bwrap_launcher_for_path_with_probe(fake_bwrap_path, |_| {
-                Some(SystemBwrapCapabilities {
-                    supports_argv0: true,
-                    supports_perms: true,
-                    supports_ro_bind_fd: true,
-                })
-            }),
-            Some(SystemBwrapLauncher {
-                program: expected,
-                supports_argv0: true,
-                supports_ro_bind_fd: true,
-            })
-        );
-    }
-
-    #[test]
-    fn prefers_system_bwrap_when_system_bwrap_lacks_argv0() {
-        let fake_bwrap = NamedTempFile::new().expect("temp file");
-        let fake_bwrap_path = fake_bwrap.path();
-
-        assert_eq!(
-            system_bwrap_launcher_for_path_with_probe(fake_bwrap_path, |_| {
-                Some(SystemBwrapCapabilities {
-                    supports_argv0: false,
-                    supports_perms: true,
-                    supports_ro_bind_fd: false,
-                })
-            }),
-            Some(SystemBwrapLauncher {
-                program: AbsolutePathBuf::from_absolute_path(fake_bwrap_path).expect("absolute"),
-                supports_argv0: false,
-                supports_ro_bind_fd: false,
-            })
-        );
-    }
-
-    #[test]
-    fn ignores_system_bwrap_when_system_bwrap_lacks_perms() {
-        let fake_bwrap = NamedTempFile::new().expect("temp file");
-
-        assert_eq!(
-            system_bwrap_launcher_for_path_with_probe(fake_bwrap.path(), |_| {
-                Some(SystemBwrapCapabilities {
-                    supports_argv0: false,
-                    supports_perms: false,
-                    supports_ro_bind_fd: false,
-                })
-            }),
-            None
-        );
-    }
-
-    #[test]
-    fn detects_fd_backed_read_only_mount_support_in_system_bwrap_help() {
-        let temp_dir = tempfile::tempdir().expect("temp directory");
-        let fake_bwrap_path = temp_dir.path().join("bwrap");
-        codex_utils_cargo_bin::write_executable(
-            &fake_bwrap_path,
-            "#!/bin/sh\nprintf '%s\\n' '--as-pid-1' '--perms' '--argv0' '--ro-bind-fd'\n",
-        )
-        .expect("write fake bubblewrap");
-
-        assert_eq!(
-            system_bwrap_capabilities(&fake_bwrap_path),
-            Some(SystemBwrapCapabilities {
-                supports_argv0: true,
-                supports_perms: true,
-                supports_ro_bind_fd: true,
-            })
-        );
-    }
-
-    #[test]
-    fn translates_fd_mounts_for_legacy_system_bubblewrap() {
-        let mut argv = vec![
-            "bwrap".to_string(),
-            "--ro-bind-fd".to_string(),
-            "7".to_string(),
-            "/tmp/socket-root".to_string(),
-            "--".to_string(),
-            "/usr/bin/codex-linux-sandbox".to_string(),
-            "--apply-seccomp-then-exec".to_string(),
-            "--".to_string(),
-            "echo".to_string(),
-            "--ro-bind-fd".to_string(),
-        ];
-
-        translate_legacy_bwrap_fd_mounts(&mut argv).expect("fd mount should translate");
-
-        assert_eq!(
-            argv,
-            vec![
-                "bwrap".to_string(),
-                "--ro-bind".to_string(),
-                "/proc/self/fd/7".to_string(),
-                "/tmp/socket-root".to_string(),
-                "--".to_string(),
-                "/usr/bin/codex-linux-sandbox".to_string(),
-                "--verify-fd-mount".to_string(),
-                "7:/tmp/socket-root".to_string(),
-                "--apply-seccomp-then-exec".to_string(),
-                "--".to_string(),
-                "echo".to_string(),
-                "--ro-bind-fd".to_string(),
-            ]
-        );
-    }
-
-    #[test]
-    fn translates_multiple_fd_mounts_for_legacy_system_bubblewrap() {
-        let mut argv = vec![
-            "bwrap".to_string(),
-            "--ro-bind-fd".to_string(),
-            "7".to_string(),
-            "/tmp/first".to_string(),
-            "--ro-bind-fd".to_string(),
-            "9".to_string(),
-            "/tmp/second:with-colon".to_string(),
-            "--".to_string(),
-            "codex-linux-sandbox".to_string(),
-            "--apply-seccomp-then-exec".to_string(),
-            "--".to_string(),
-            "true".to_string(),
-        ];
-
-        translate_legacy_bwrap_fd_mounts(&mut argv).expect("fd mounts should translate");
-
-        assert_eq!(
-            argv,
-            vec![
-                "bwrap".to_string(),
-                "--ro-bind".to_string(),
-                "/proc/self/fd/7".to_string(),
-                "/tmp/first".to_string(),
-                "--ro-bind".to_string(),
-                "/proc/self/fd/9".to_string(),
-                "/tmp/second:with-colon".to_string(),
-                "--".to_string(),
-                "codex-linux-sandbox".to_string(),
-                "--verify-fd-mount".to_string(),
-                "7:/tmp/first".to_string(),
-                "--verify-fd-mount".to_string(),
-                "9:/tmp/second:with-colon".to_string(),
-                "--apply-seccomp-then-exec".to_string(),
-                "--".to_string(),
-                "true".to_string(),
-            ]
-        );
-    }
-
-    #[test]
-    fn rejects_malformed_legacy_bubblewrap_fd_mounts() {
-        for (fd, destination) in [
-            ("invalid", "/tmp/socket-root"),
-            ("2", "/tmp/socket-root"),
-            ("7", "relative/socket-root"),
-        ] {
-            let mut argv = vec![
-                "bwrap".to_string(),
-                "--ro-bind-fd".to_string(),
-                fd.to_string(),
-                destination.to_string(),
-                "--".to_string(),
-                "codex-linux-sandbox".to_string(),
-            ];
-
-            assert!(translate_legacy_bwrap_fd_mounts(&mut argv).is_err());
-        }
-    }
-
-    #[test]
-    fn rejects_fd_mounts_without_the_trusted_inner_sandbox_stage() {
-        let mut argv = vec![
-            "bwrap".to_string(),
-            "--ro-bind-fd".to_string(),
-            "7".to_string(),
-            "/tmp/socket-root".to_string(),
-            "--".to_string(),
-            "/bin/true".to_string(),
-            "--".to_string(),
-            "--apply-seccomp-then-exec".to_string(),
-        ];
-
-        assert!(translate_legacy_bwrap_fd_mounts(&mut argv).is_err());
-    }
-
-    #[test]
-    fn rejects_duplicate_legacy_bubblewrap_fd_mounts() {
-        let mut argv = vec![
-            "bwrap".to_string(),
-            "--ro-bind-fd".to_string(),
-            "7".to_string(),
-            "/tmp/first".to_string(),
-            "--ro-bind-fd".to_string(),
-            "7".to_string(),
-            "/tmp/second".to_string(),
-            "--".to_string(),
-            "codex-linux-sandbox".to_string(),
-        ];
-
-        assert!(translate_legacy_bwrap_fd_mounts(&mut argv).is_err());
-    }
-
-    #[test]
-    fn ignores_system_bwrap_when_system_bwrap_is_missing() {
-        assert_eq!(
-            system_bwrap_launcher_for_path(Path::new("/definitely/not/a/bwrap")),
-            None
-        );
-    }
-}
+#[path = "launcher_tests.rs"]
+mod tests;

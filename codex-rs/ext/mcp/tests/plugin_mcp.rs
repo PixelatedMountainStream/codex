@@ -303,7 +303,7 @@ async fn selected_root_ownership_retries_errors_and_caches_success() -> TestResu
 
     for (phase, enabled_root, expected) in [
         (0, None, vec![("standalone", vec![])]),
-        (1, None, vec![]),
+        (1, None, vec![("standalone", vec![])]),
         (2, Some("owned-subfolder"), vec![("selected-root", vec![])]),
         (
             3,
@@ -350,8 +350,8 @@ async fn selected_root_ownership_retries_errors_and_caches_success() -> TestResu
             .fallback_cwd(Some(codex_home.path().to_path_buf()))
             .build()
             .await?;
-        // A warning requires metadata probing, which the test filesystem cannot sandbox.
-        // Complete discovery retries ownership under the same sandbox, root, and policy.
+        // Neither incomplete nor legacy complete discovery proves that a marker is absent.
+        // The scoped metadata probe fails here; later readable roots must retry ownership.
         let discovery = (phase < 2).then(|| {
             ExecutorCapabilityDiscoverySnapshot::new(
                 std::slice::from_ref(standalone),
@@ -380,6 +380,7 @@ async fn selected_root_ownership_retries_errors_and_caches_success() -> TestResu
                     "test_originator",
                     &selected_roots,
                     discovery.as_ref(),
+                    /*executor_capability_discovery_v2*/ None,
                 ),
                 &config.plugins,
             )
@@ -586,7 +587,7 @@ default_tools_approval_mode = "auto"
                     },
                 ),
             ]),
-            false,
+            true,
             Some(AppToolApproval::Prompt),
         )
     );
@@ -652,9 +653,18 @@ async fn raw_selected_plugin_contributions(
         .features
         .enabled(Feature::ExecutorCapabilityDiscovery)
     {
+        let resolved_roots = environment_manager
+            .resolve_selected_capability_roots(
+                &selected_capability_roots,
+                &HashMap::from([(
+                    LOCAL_ENVIRONMENT_ID.to_string(),
+                    environment_manager.get_environment(LOCAL_ENVIRONMENT_ID),
+                )]),
+            )
+            .await;
         Some(
-            ExecutorCapabilityDiscoveryCache::new(environment_manager)
-                .snapshot(&selected_capability_roots, &Default::default())
+            ExecutorCapabilityDiscoveryCache::default()
+                .snapshot(&resolved_roots, &Default::default())
                 .await,
         )
     } else {
@@ -670,6 +680,7 @@ async fn raw_selected_plugin_contributions(
                 "test_originator",
                 &selected_capability_roots,
                 executor_capability_discovery.as_ref(),
+                /*executor_capability_discovery_v2*/ None,
             ),
             &config.plugins,
         )
@@ -746,19 +757,21 @@ async fn run_cloud_plugin_projection_scenarios() -> anyhow::Result<()> {
             } else if cloud_available {
                 Ok(PluginCatalog {
                     entries: vec![PluginCatalogEntry {
+                        enabled: true,
                         id: PluginIdentity::Remote {
                             remote_plugin_id: "plugin_notes".into(),
                         },
                         display_name: "Cloud Notes".into(),
-                        version: Some("1".into()),
-                        mcp_servers: [("notes".into(), declaration.to_string())].into(),
+                        version: "1".into(),
+                        mcp_servers: [("notes".into(), declaration.clone())].into(),
                         connector_ids: vec!["calendar".into()],
                         locations: vec![PluginSourceLocation::Cloud {
                             resource_uri: "plugin://plugin_notes".into(),
                             bundle_uri: None,
+                            release_id: None,
                         }],
                     }],
-                    warnings: Vec::new(),
+                    ..Default::default()
                 })
             } else {
                 Err("plugin-service unavailable".into())
@@ -812,6 +825,7 @@ async fn run_cloud_plugin_projection_scenarios() -> anyhow::Result<()> {
                 .environment_ready(
                     &selection,
                     EnvironmentConfig {
+                        environment_hooks: Default::default(),
                         allow_login_shell: false,
                         workspace_roots: selection.workspace_roots.clone(),
                         permission_profile: PermissionProfileSnapshot::legacy(
@@ -822,6 +836,7 @@ async fn run_cloud_plugin_projection_scenarios() -> anyhow::Result<()> {
                         windows_sandbox_type: test.config.permissions.windows_sandbox_type,
                         use_legacy_landlock: test.config.features.use_legacy_landlock(),
                         exec_policy: None,
+                        plugins: Default::default(),
                         mcp_policy: None,
                         network_policy: None,
                         selected_capability_roots: vec![SelectedCapabilityRoot {
@@ -896,6 +911,7 @@ async fn run_cloud_plugin_projection_scenarios() -> anyhow::Result<()> {
             initialized, installed,
             "{case}: cloud-only declarations must not start MCPs"
         );
+        // Failed discovery stays in cooldown across both model steps.
         assert_eq!(
             cloud.calls.load(Ordering::SeqCst),
             usize::from(cloud_enabled),
@@ -923,6 +939,164 @@ async fn run_cloud_plugin_projection_scenarios() -> anyhow::Result<()> {
             "{case}"
         );
         test.codex.shutdown_and_wait().await?;
+    }
+    Ok(())
+}
+
+/// An empty entry lists only this executor's installation and inherits its default.
+/// A thread preference wins for listed installations. A default alone lists nothing.
+#[tokio::test]
+async fn executor_plugin_enablement_is_scoped_and_overridable() -> TestResult {
+    use codex_exec_server::ExecutorCapabilityDiscoveryV2Snapshot;
+    use codex_extension_api::PluginEnablement::DisabledForInstallation;
+    use codex_extension_api::PluginEnablement::DisabledForThread;
+    use codex_extension_api::PluginEnablement::Enabled;
+    use codex_protocol::protocol::EnvironmentConfigState;
+    use codex_protocol::protocol::TurnEnvironmentSelection;
+    use core_test_support::test_codex::environment_config_for_selection;
+
+    let home = tempfile::tempdir()?;
+    let mut builder = ExtensionRegistryBuilder::new();
+    codex_mcp_extension::install_plugins(
+        &mut builder,
+        Arc::new(EnvironmentManager::default_for_tests()),
+    );
+    let registry = builder.build();
+    let init = ExtensionDataInit::new();
+    let store = ExtensionData::new_with_init("test-thread", init.clone());
+    let inventory = Arc::new(serde_json::from_value(json!({
+        "plugins": [{
+            "id": "notes@market", "displayName": "Notes", "version": "1",
+            "root": "file:///notes", "remotePluginId": null,
+            "files": {"manifest": {"path": "file:///notes/.codex-plugin/plugin.json",
+                "contents": "{\"name\":\"notes\"}"}, "mcpConfig": null, "appsConfig": null},
+            "skills": []
+        }],
+        "skills": [], "warnings": []
+    }))?);
+    let executors = [
+        (
+            "opt-in",
+            json!({"_default": {"enabled": false}, "notes@market": {"enabled": true}}),
+        ),
+        (
+            "opt-out",
+            json!({"_default": {"enabled": true}, "notes@market": {"enabled": false}}),
+        ),
+        ("default-only", json!({"_default": {"enabled": true}})),
+        ("empty-entry", json!({"_default": {}, "notes@market": {}})),
+        (
+            "inherit-off",
+            json!({"_default": {"enabled": false}, "notes@market": {}}),
+        ),
+        ("no-default", json!({"notes@market": {}})),
+        ("invalid", json!({"_default": {}})),
+    ];
+    let snapshots = executors
+        .each_ref()
+        .map(|(id, _)| ExecutorCapabilityDiscoveryV2Snapshot {
+            environment_id: (*id).to_owned(),
+            result: Ok(Arc::clone(&inventory)),
+        });
+    for (thread, expected) in [
+        (
+            "",
+            [
+                Enabled,
+                DisabledForInstallation,
+                DisabledForInstallation,
+                Enabled,
+                DisabledForInstallation,
+                Enabled,
+                DisabledForInstallation,
+            ],
+        ),
+        (
+            r#"plugins."notes@market".enabled = true"#,
+            [
+                Enabled,
+                Enabled,
+                Enabled,
+                Enabled,
+                Enabled,
+                Enabled,
+                DisabledForInstallation,
+            ],
+        ),
+        (
+            r#"plugins."notes@market".enabled = false"#,
+            [DisabledForThread; 7],
+        ),
+        (
+            r#"plugins."notes@market".mcp_servers.notes.enabled = true"#,
+            [
+                Enabled,
+                DisabledForInstallation,
+                Enabled,
+                Enabled,
+                DisabledForInstallation,
+                Enabled,
+                DisabledForInstallation,
+            ],
+        ),
+        (
+            "plugins._default = {}",
+            [
+                Enabled,
+                Enabled,
+                DisabledForInstallation,
+                Enabled,
+                Enabled,
+                Enabled,
+                DisabledForInstallation,
+            ],
+        ),
+        ("plugins._default.enabled = false", [DisabledForThread; 7]),
+    ] {
+        fs::write(home.path().join("config.toml"), thread)?;
+        let config = ConfigBuilder::default()
+            .codex_home(home.path().to_path_buf())
+            .fallback_cwd(Some(home.path().to_path_buf()))
+            .build()
+            .await?;
+        let mut environments = Vec::new();
+        for (id, plugins) in &executors {
+            let mut selection = TurnEnvironmentSelection {
+                environment_id: (*id).to_owned(),
+                cwd: PathUri::parse("file:///workspace")?,
+                workspace_roots: Vec::new(),
+                config: EnvironmentConfigState::FromThread,
+                selected_capability_roots: Default::default(),
+            };
+            let mut attachment = environment_config_for_selection(&config, &selection);
+            attachment.plugins = serde_json::from_value(plugins.clone())?;
+            if *id == "invalid" {
+                attachment
+                    .plugins
+                    .invalid_plugin_ids
+                    .insert("notes@market".to_owned());
+            }
+            selection.config = EnvironmentConfigState::Ready(attachment);
+            environments.push(selection);
+        }
+        let context = McpServerContributionContext::for_step(
+            &config,
+            &init,
+            &store,
+            "test",
+            &[],
+            /*executor_capability_discovery*/ None,
+            Some(&snapshots),
+        )
+        .with_selected_environments(&environments);
+        let plugins = registry.mcp_server_contributors()[0]
+            .selected_plugins(context, &config.plugins)
+            .await;
+        assert_eq!(
+            plugins.iter().map(|p| p.enabled).collect::<Vec<_>>(),
+            expected,
+            "{thread}"
+        );
     }
     Ok(())
 }

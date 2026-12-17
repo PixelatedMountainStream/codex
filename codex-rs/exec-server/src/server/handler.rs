@@ -22,6 +22,9 @@ use crate::client::http_client::RouteAwareHttpRequestRunner;
 use crate::discover_v2::capability_manager::CapabilityManager;
 use crate::environment_config::ReadEnvironmentConfigError;
 use crate::environment_config::read_environment_config;
+use crate::file_handle::FileOpenRegistration;
+use crate::local_process::Termination;
+use crate::noise_relay::stream_handler::DirectNoiseAttachment;
 use crate::protocol::CapabilityRootsDiscoverParams;
 use crate::protocol::CapabilityRootsDiscoverResponse;
 use crate::protocol::EnvironmentConfigReadParams;
@@ -39,6 +42,8 @@ use crate::protocol::FsCopyParams;
 use crate::protocol::FsCopyResponse;
 use crate::protocol::FsCreateDirectoryParams;
 use crate::protocol::FsCreateDirectoryResponse;
+use crate::protocol::FsGetMetadataBatchParams;
+use crate::protocol::FsGetMetadataBatchResponse;
 use crate::protocol::FsGetMetadataParams;
 use crate::protocol::FsGetMetadataResponse;
 use crate::protocol::FsOpenParams;
@@ -79,13 +84,19 @@ use crate::server::session_registry::SessionHandle;
 use crate::server::session_registry::SessionRegistry;
 use crate::telemetry::ExecutorRegistration;
 
+#[path = "missing_watch.rs"]
+mod missing_watch;
+
 pub(crate) struct ExecServerHandler {
     pub(super) executor_registration: Option<Arc<ExecutorRegistration>>,
+    pub(super) direct_attachment: Option<DirectNoiseAttachment>,
     session_registry: Arc<SessionRegistry>,
     capability_manager: Arc<CapabilityManager>,
     notifications: RpcNotificationSender,
     session: StdMutex<Option<SessionHandle>>,
     active_body_stream_ids: Mutex<HashSet<String>>,
+    // Only the newest observation on this physical connection can be reused.
+    missing_watch: Arc<StdMutex<missing_watch::MissingWatch>>,
     background_task_shutdown: CancellationToken,
     background_tasks: TaskTracker,
     file_system: FileSystemHandler,
@@ -105,14 +116,17 @@ impl ExecServerHandler {
     ) -> Self {
         Self {
             executor_registration: None,
+            direct_attachment: None,
             session_registry,
+            // Share sandbox helpers across connections, keeping open file handles connection-local.
+            file_system: FileSystemHandler::new(capability_manager.file_system.clone()),
             capability_manager,
             notifications,
             session: StdMutex::new(None),
             active_body_stream_ids: Mutex::new(HashSet::new()),
+            missing_watch: Arc::default(),
             background_task_shutdown: CancellationToken::new(),
             background_tasks: TaskTracker::new(),
-            file_system: FileSystemHandler::new(runtime_paths.clone()),
             runtime_paths,
             http_client: RouteAwareHttpClient::new(http_client_factory),
             initialize_requested: AtomicBool::new(false),
@@ -151,6 +165,7 @@ impl ExecServerHandler {
                 params.resume_session_id.clone(),
                 self.notifications.clone(),
                 self.runtime_paths.clone(),
+                self.direct_attachment.clone(),
             )
             .await
         {
@@ -262,10 +277,28 @@ impl ExecServerHandler {
 
     pub(crate) async fn terminate(
         &self,
+        request_id: RequestId,
         params: TerminateParams,
-    ) -> Result<TerminateResponse, JSONRPCErrorError> {
+    ) -> Result<Option<TerminateResponse>, JSONRPCErrorError> {
         let session = self.require_initialized_for("exec")?;
-        session.process().terminate(params).await
+        match session.process().begin_termination(params).await {
+            Termination::Complete(response) => Ok(Some(response)),
+            Termination::Graceful(process) => {
+                // The process is already selected in request order. Let other stops run during
+                // the grace period. A disconnect can cancel the reply, but must still allow KILL.
+                let notifications = self.notifications.clone();
+                let shutdown = self.background_task_shutdown.clone();
+                self.background_tasks.spawn(async move {
+                    process.terminate_gracefully().await;
+                    let result = serde_json::json!(TerminateResponse { running: true });
+                    tokio::select! {
+                        _ = shutdown.cancelled() => {}
+                        _ = notifications.response(request_id, result) => {}
+                    }
+                });
+                Ok(None)
+            }
+        }
     }
 
     pub(crate) async fn http_request(
@@ -342,17 +375,25 @@ impl ExecServerHandler {
     ) -> Result<Arc<DiscoverV2CapabilitiesResponse>, JSONRPCErrorError> {
         self.require_initialized_for("capability discovery")?;
         self.capability_manager
-            .get_or_refresh_discovery(params)
+            .discover(params.sandbox, params.force_reload)
             .await
             .map_err(|error| internal_error(error.to_string()))
+    }
+
+    pub(crate) fn reserve_fs_open(
+        &self,
+        handle_id: &str,
+    ) -> Result<FileOpenRegistration, JSONRPCErrorError> {
+        self.require_initialized_for("filesystem")?;
+        self.file_system.reserve_open(handle_id)
     }
 
     pub(crate) async fn fs_open(
         &self,
         params: FsOpenParams,
+        registration: FileOpenRegistration,
     ) -> Result<FsOpenResponse, JSONRPCErrorError> {
-        self.require_initialized_for("filesystem")?;
-        self.file_system.open(params).await
+        self.file_system.open(params, registration).await
     }
 
     pub(crate) async fn fs_read_block(
@@ -393,6 +434,32 @@ impl ExecServerHandler {
     ) -> Result<FsCreateDirectoryResponse, JSONRPCErrorError> {
         self.require_initialized_for("filesystem")?;
         self.file_system.create_directory(params).await
+    }
+
+    pub(crate) async fn fs_watch_missing(
+        &self,
+        params: crate::protocol::FsWatchMissingParams,
+    ) -> Result<crate::protocol::FsWatchMissingResponse, JSONRPCErrorError> {
+        self.require_initialized_for("filesystem")?;
+        let watch = Arc::clone(&self.missing_watch);
+        let notifications = self.notifications.clone();
+        let shutdown = self.background_task_shutdown.clone();
+        tokio::task::spawn_blocking(move || {
+            let Ok(mut active) = watch.try_lock() else {
+                return Ok(crate::protocol::FsWatchMissingResponse { watching: false });
+            };
+            active.register(params, notifications, shutdown)
+        })
+        .await
+        .map_err(|error| crate::rpc::internal_error(error.to_string()))?
+    }
+
+    pub(crate) async fn fs_get_metadata_batch(
+        &self,
+        params: FsGetMetadataBatchParams,
+    ) -> Result<FsGetMetadataBatchResponse, JSONRPCErrorError> {
+        self.require_initialized_for("filesystem")?;
+        self.file_system.get_metadata_batch(params).await
     }
 
     pub(crate) async fn fs_get_metadata(

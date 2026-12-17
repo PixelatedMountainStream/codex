@@ -4,9 +4,13 @@ use super::*;
 use crate::context::world_state::test_support::render_section_cases;
 use crate::context_manager::updates::merge_world_state_updates;
 use crate::session::extension_metrics::from_session_telemetry;
+use codex_code_mode::ExecDefinition;
+use codex_code_mode::ToolCatalogFormat;
+use codex_models_manager::model_info::model_info_from_slug;
 use codex_otel::MetricsClient;
 use codex_otel::MetricsConfig;
 use codex_otel::SessionTelemetry;
+use codex_prompts::ResolvedModelMessages;
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::SessionSource;
 use opentelemetry_sdk::metrics::InMemoryMetricExporter;
@@ -25,12 +29,25 @@ fn item(tools: Vec<Value>) -> ResponseItem {
     ResponseItem::AdditionalTools {
         id: None,
         role: "developer".to_string(),
-        tools,
+        tools: Arc::from(tools),
     }
 }
 
 fn namespace(name: &str, tools: Vec<Value>) -> Value {
     json!({"type": "namespace", "name": name, "description": "Tools.", "tools": tools})
+}
+
+fn make_exec_definitions(entries: Vec<ExecDefinition>) -> Arc<ExecDefinitions> {
+    Arc::new(ExecDefinitions {
+        entries,
+        ..Default::default()
+    })
+}
+
+fn exec_declaration(description: &str, grammar: &str) -> Value {
+    json!({"type": "namespace", "name": "functions", "description": "",
+        "tools": [{"type": "custom", "name": "exec", "description": description,
+            "format": {"type": "grammar", "syntax": "lark", "definition": grammar}}]})
 }
 
 #[test]
@@ -163,7 +180,7 @@ async fn snapshots_namespace_transitions() {
             "functions",
             vec![declaration("unchanged"), declaration("restored")],
         )],
-        Some(telemetry),
+        Some(Arc::clone(&telemetry)),
     )
     .unwrap();
 
@@ -198,19 +215,154 @@ async fn snapshots_namespace_transitions() {
                 .attributes()
                 .map(|attribute| (attribute.key.as_str(), attribute.value.as_str().to_string()))
                 .collect::<BTreeMap<_, _>>();
-            assert_eq!(tags.len(), 1);
-            (tags["action"].clone(), point.value())
+            assert_eq!(tags.len(), 2);
+            (
+                (tags["action"].clone(), tags["tool"].clone()),
+                point.value(),
+            )
         })
         .collect::<BTreeMap<_, _>>();
     // Initial/full snapshots and unchanged catalogs contribute nothing; namespace
     // headers do not count, and removing a whole namespace counts each member.
     assert_eq!(
         counts,
-        BTreeMap::from([
-            ("added".to_string(), 6),
-            ("removed".to_string(), 11),
-            ("schema_changed".to_string(), 1),
-        ])
+        [
+            ("added", "functions.added", 1),
+            ("added", "functions.changed", 1),
+            ("added", "functions.removed", 1),
+            ("added", "functions.restored", 1),
+            ("added", "functions.unchanged", 2),
+            ("removed", "functions.added", 3),
+            ("removed", "functions.changed", 3),
+            ("removed", "functions.removed", 1),
+            ("removed", "functions.unchanged", 2),
+            ("removed", "other.lookup", 2),
+            ("schema_changed", "functions.changed", 1),
+        ]
+        .into_iter()
+        .map(|(action, tool, count)| ((action.to_string(), tool.to_string()), count))
+        .collect()
+    );
+    let histogram = snapshot
+        .scope_metrics()
+        .flat_map(ScopeMetrics::metrics)
+        .find(|metric| metric.name() == TOOL_SPEC_DESCRIPTION_BYTES_METRIC)
+        .expect("tool description byte histogram");
+    let AggregatedMetrics::F64(MetricData::Histogram(histogram)) = histogram.data() else {
+        panic!("tool description bytes must be a histogram");
+    };
+    assert_eq!(
+        histogram
+            .data_points()
+            .map(|point| (
+                point
+                    .attributes()
+                    .map(|tag| (tag.key.as_str(), tag.value.to_string()))
+                    .collect::<Vec<_>>(),
+                point.count(),
+                point.sum(),
+            ))
+            .collect::<Vec<_>>(),
+        vec![(
+            vec![("tool", "functions.changed".to_string())],
+            1,
+            "Look up a value.".len() as f64
+        )],
+    );
+    // Granular exec entries have separate metrics; full catalogs never count as entry deltas.
+    let [exec_original, exec_updated] = [
+        [
+            ("Tool: tools.a", "Original a."),
+            ("Tool: tools.b", "Original b."),
+            ("Namespace instructions: example", "Original guidance."),
+        ],
+        [
+            ("Tool: tools.a", "Updated a: é."),
+            ("Tool: tools.c", "Added c."),
+            ("Namespace instructions: example", "Updated guidance."),
+        ],
+    ]
+    .map(|entries| {
+        TopLevelToolsState::new(
+            /*messages*/ Default::default(),
+            vec![exec_declaration("Full exec catalog.", "grammar")],
+            Some(Arc::clone(&telemetry)),
+        )
+        .unwrap()
+        .with_incremental_exec_tools(Some(make_exec_definitions(
+            entries
+                .into_iter()
+                .map(|(key, description)| ExecDefinition {
+                    key: key.to_string(),
+                    description: description.to_string(),
+                })
+                .collect(),
+        )))
+    });
+    let initial = exec_original.render_diff(Absent).0.unwrap();
+    let (updated, updates) = exec_updated.render_diff(Known(&initial));
+    let rendered = merge_world_state_updates(updates);
+    let ResponseItem::Message { content, .. } = &rendered[0] else {
+        panic!("exec update must be a message");
+    };
+    let ContentItem::InputText { text } = &content[0] else {
+        panic!("exec update must contain text");
+    };
+    let update_bytes = text.len();
+    let hidden = TopLevelToolsState::new(
+        /*messages*/ Default::default(),
+        Vec::new(),
+        Some(telemetry),
+    )
+    .unwrap()
+    .with_incremental_exec_tools(/*exec_definitions*/ None);
+    let hidden = hidden.render_diff(Known(&updated.unwrap())).0.unwrap();
+    // Returning to the original catalog sends a full declaration and withdraws c.
+    let restored = exec_original.render_diff(Known(&hidden)).0.unwrap();
+    assert!(exec_original.render_diff(Known(&restored)).1.is_empty());
+
+    let snapshot = metrics.snapshot().unwrap();
+    let counter = snapshot
+        .scope_metrics()
+        .flat_map(ScopeMetrics::metrics)
+        .find(|metric| metric.name() == EXEC_TOOL_ENTRY_UPDATES_METRIC)
+        .expect("exec entry update counter");
+    let AggregatedMetrics::U64(MetricData::Sum(sum)) = counter.data() else {
+        panic!("exec entry updates must be a counter");
+    };
+    assert_eq!(
+        sum.data_points()
+            .map(|point| {
+                let tags = point
+                    .attributes()
+                    .map(|tag| (tag.key.as_str(), tag.value.to_string()))
+                    .collect::<BTreeMap<_, _>>();
+                assert_eq!(tags.len(), 1);
+                (tags["action"].clone(), point.value())
+            })
+            .collect::<BTreeMap<_, _>>(),
+        [
+            ("added".to_string(), 1),
+            ("schema_changed".to_string(), 2),
+            ("removed".to_string(), 2),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    let histogram = snapshot
+        .scope_metrics()
+        .flat_map(ScopeMetrics::metrics)
+        .find(|metric| metric.name() == EXEC_TOOL_UPDATE_BYTES_METRIC)
+        .expect("exec update byte histogram");
+    let AggregatedMetrics::F64(MetricData::Histogram(histogram)) = histogram.data() else {
+        panic!("exec update bytes must be a histogram");
+    };
+    assert_eq!(
+        histogram
+            .data_points()
+            .map(|point| (point.attributes().count(), point.count(), point.sum()))
+            .collect::<Vec<_>>(),
+        vec![(0, 1, update_bytes as f64)],
     );
     metrics.shutdown().unwrap();
 }
@@ -220,6 +372,7 @@ fn initial_catalog_preserves_order_and_unchanged_catalog_emits_nothing() {
     let definitions = vec![
         namespace("zebra", vec![declaration("lookup")]),
         namespace("alpha", vec![declaration("lookup")]),
+        namespace("exec", vec![declaration("lookup")]),
     ];
     let state = TopLevelToolsState::new(
         /*messages*/ Default::default(),
@@ -238,18 +391,32 @@ fn initial_catalog_preserves_order_and_unchanged_catalog_emits_nothing() {
         vec![item(definitions.clone())]
     );
     let snapshot = snapshot.unwrap();
+    let saved = serde_json::to_value(&snapshot).unwrap();
     assert_eq!(
-        snapshot.keys().map(String::as_str).collect::<Vec<_>>(),
-        vec!["alpha", "alpha.lookup", "zebra", "zebra.lookup"]
+        saved
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        vec![
+            "alpha",
+            "alpha.lookup",
+            "exec",
+            "exec.lookup",
+            "zebra",
+            "zebra.lookup"
+        ]
     );
+    let snapshot: TopLevelToolsSnapshot = serde_json::from_value(saved).unwrap();
     let (unchanged_snapshot, updates) = state.render_diff(PreviousSectionState::Known(&snapshot));
     assert_eq!(unchanged_snapshot, Some(snapshot.clone()));
     assert!(updates.is_empty());
 
     let reworded = TopLevelToolsState::new(
         ResolvedIncrementalToolMessages {
-            tool_update_hint: "New wording".to_string(),
-            removed_tools_header: "Removed".to_string(),
+            tool_update_hint: "New wording".into(),
+            removed_tools_header: "Removed".into(),
             ..Default::default()
         },
         definitions,
@@ -281,7 +448,10 @@ fn empty_catalog_is_persisted_and_can_add_tools_again() {
     )
     .unwrap();
     let (snapshot, updates) = empty.render_diff(PreviousSectionState::Known(&previous));
-    assert_eq!(snapshot, Some(BTreeMap::new()));
+    assert_eq!(
+        snapshot,
+        Some(TopLevelToolsSnapshot::ToolsOnly(BTreeMap::new()))
+    );
     assert_eq!(
         merge_world_state_updates(updates),
         vec![ContextualUserFragment::into(RemovedTools {
@@ -294,8 +464,10 @@ fn empty_catalog_is_persisted_and_can_add_tools_again() {
     assert_eq!(
         merge_world_state_updates(updates),
         vec![
-            ContextualUserFragment::into(IncrementalToolsHint(
-                ResolvedIncrementalToolMessages::default().tool_update_hint
+            ContextualUserFragment::into(IncrementalToolsUpdate(
+                ResolvedIncrementalToolMessages::default()
+                    .tool_update_hint
+                    .as_cow()
             )),
             item(definitions),
         ]
@@ -344,8 +516,10 @@ fn namespace_diff_contains_only_changed_and_added_tools() {
     assert_eq!(
         merge_world_state_updates(updates),
         vec![
-            ContextualUserFragment::into(IncrementalToolsHint(
-                ResolvedIncrementalToolMessages::default().tool_update_hint
+            ContextualUserFragment::into(IncrementalToolsUpdate(
+                ResolvedIncrementalToolMessages::default()
+                    .tool_update_hint
+                    .as_cow()
             )),
             item(vec![expected]),
             ContextualUserFragment::into(RemovedTools {
@@ -388,14 +562,16 @@ fn new_namespaces_share_one_notice_before_their_declarations() {
     assert_eq!(
         prefix,
         vec![
-            ContextualUserFragment::into(IncrementalToolsHint(
-                ResolvedIncrementalToolMessages::default().tool_update_hint
+            ContextualUserFragment::into(IncrementalToolsUpdate(
+                ResolvedIncrementalToolMessages::default()
+                    .tool_update_hint
+                    .as_cow()
             )),
             item(additions.clone()),
         ]
     );
     assert!(remaining.is_empty());
-    state.messages.tool_update_hint.clear();
+    state.messages.tool_update_hint = "".into();
     let (_, updates) = state.render_diff(PreviousSectionState::Known(&previous));
     let (prefix, remaining) = super::super::split_prefix_updates(updates);
     assert_eq!(prefix, vec![item(additions)]);
@@ -448,8 +624,8 @@ fn namespace_description_change_does_not_repeat_unchanged_tools(
     updated["description"] = json!(instructions);
     let mut messages = ResolvedIncrementalToolMessages::default();
     if let Some((prefix, cleared_template)) = wording {
-        messages.namespace_instructions_prefix = prefix.to_string();
-        messages.namespace_instructions_cleared = cleared_template.to_string();
+        messages.namespace_instructions_prefix = prefix.into();
+        messages.namespace_instructions_cleared = cleared_template.into();
     }
     let current = TopLevelToolsState::new(messages, vec![updated], /*metrics*/ None).unwrap();
     let (snapshot, updates) = current.render_diff(PreviousSectionState::Known(&snapshot));
@@ -458,9 +634,13 @@ fn namespace_description_change_does_not_repeat_unchanged_tools(
         if expected.is_empty() {
             Vec::new()
         } else {
-            vec![ContextualUserFragment::into(DeveloperInstructions::new(
-                expected,
-            ))]
+            vec![ContextualUserFragment::into(
+                DeveloperInstructions::new(expected).with_metadata(
+                    codex_protocol::models::ContentItemMetadata::tool(Some(
+                        codex_protocol::models::ContentItemNamespace::Functions,
+                    )),
+                ),
+            )]
         }
     );
     assert!(
@@ -499,8 +679,10 @@ fn tool_type_change_keeps_the_callable_name_available() {
     assert_eq!(
         merge_world_state_updates(updates),
         vec![
-            ContextualUserFragment::into(IncrementalToolsHint(
-                ResolvedIncrementalToolMessages::default().tool_update_hint
+            ContextualUserFragment::into(IncrementalToolsUpdate(
+                ResolvedIncrementalToolMessages::default()
+                    .tool_update_hint
+                    .as_cow()
             )),
             item(vec![updated]),
             ContextualUserFragment::into(RemovedTools {
@@ -553,6 +735,7 @@ fn namespace_removals_emit_one_notice() {
                 "functions.removed".to_string(),
                 "web_search".to_string(),
             ],
+            ..Default::default()
         })]
     );
 }
@@ -587,5 +770,256 @@ fn namespace_replaced_by_builtin_keeps_the_replacement_available() {
                 ..Default::default()
             }),
         ],
+    );
+}
+
+#[test]
+fn resumed_exec_refreshes_only_when_the_catalog_format_changes() {
+    let build = |format| {
+        let (description, definitions) =
+            codex_code_mode::build_exec_tool_description_and_definitions(
+                &[],
+                &[],
+                &BTreeMap::new(),
+                codex_code_mode::DEFAULT_EXEC_YIELD_TIME_MS,
+                /*code_mode_only*/ true,
+                codex_code_mode::ImageDetailVisibility::Visible,
+                codex_code_mode::DeferredToolDiscovery::Catalog,
+                /*incremental_exec_enabled*/ true,
+                format,
+                codex_code_mode::SchemaComposition::Legacy,
+                /*messages*/ None,
+            );
+        let declaration = exec_declaration(&description, "grammar");
+        let state = TopLevelToolsState::new(
+            /*messages*/ Default::default(),
+            vec![declaration.clone()],
+            /*metrics*/ None,
+        )
+        .unwrap()
+        .with_incremental_exec_tools(Some(Arc::new(definitions)));
+        (state, declaration)
+    };
+
+    let formats = [ToolCatalogFormat::Legacy, ToolCatalogFormat::Structured];
+    for before in formats {
+        let (original, _) = build(before);
+        let snapshot = original
+            .render_diff(PreviousSectionState::Absent)
+            .0
+            .unwrap();
+        let restored: TopLevelToolsSnapshot =
+            serde_json::from_value(serde_json::to_value(snapshot).unwrap()).unwrap();
+        for after in formats {
+            let (resumed, declaration) = build(after);
+            let (next, updates) = resumed.render_diff(PreviousSectionState::Known(&restored));
+            let expected = if before == after {
+                Vec::new()
+            } else {
+                vec![
+                    ContextualUserFragment::into(IncrementalToolsUpdate(
+                        ResolvedIncrementalToolMessages::default()
+                            .tool_update_hint
+                            .as_cow(),
+                    )),
+                    item(vec![declaration]),
+                ]
+            };
+            assert_eq!(
+                merge_world_state_updates(updates),
+                expected,
+                "{before:?} -> {after:?}"
+            );
+            assert!(
+                resumed
+                    .render_diff(PreviousSectionState::Known(&next.unwrap()))
+                    .1
+                    .is_empty()
+            );
+        }
+    }
+}
+
+#[test]
+fn hidden_exec_is_not_reintroduced_and_returning_exec_restores_full_catalog() {
+    let original = exec_declaration("Shared MCP Types:", "grammar");
+    let exec_definitions = make_exec_definitions(vec![ExecDefinition {
+        key: "Tool: tools.a".to_string(),
+        description: "### a\ndeclare const tools: { a(): Promise<string> };".to_string(),
+    }]);
+    let current = TopLevelToolsState::new(
+        /*messages*/ Default::default(),
+        vec![original.clone()],
+        /*metrics*/ None,
+    )
+    .unwrap()
+    .with_incremental_exec_tools(Some(Arc::clone(&exec_definitions)));
+    let (baseline, full) = current.render_diff(PreviousSectionState::Absent);
+    assert_eq!(
+        merge_world_state_updates(full),
+        vec![ResponseItem::AdditionalTools {
+            id: None,
+            role: "developer".to_string(),
+            tools: Arc::from(vec![original.clone()])
+        },]
+    );
+    let hidden = TopLevelToolsState::new(
+        /*messages*/ Default::default(),
+        Vec::new(),
+        /*metrics*/ None,
+    )
+    .unwrap()
+    .with_incremental_exec_tools(Some(exec_definitions));
+    let (empty, updates) = hidden.render_diff(PreviousSectionState::Known(&baseline.unwrap()));
+    assert_eq!(
+        merge_world_state_updates(updates),
+        vec![ContextualUserFragment::into(RemovedTools {
+            namespaces: vec!["functions".to_string()],
+            ..Default::default()
+        })],
+    );
+    // Retain identities for removals on return, but require a fresh exec declaration.
+    let restored: TopLevelToolsSnapshot =
+        serde_json::from_value(serde_json::to_value(empty.unwrap()).unwrap()).unwrap();
+    let hint = ContextualUserFragment::into(IncrementalToolsUpdate(
+        ResolvedIncrementalToolMessages::default()
+            .tool_update_hint
+            .as_cow(),
+    ));
+    let namespace_instructions = ContextualUserFragment::into(
+        DeveloperInstructions::new(
+            "The functions namespace no longer has additional instructions.".to_string(),
+        )
+        .with_metadata(ContentItemMetadata::tool(Some(
+            "functions".to_string().into(),
+        ))),
+    );
+    assert_eq!(
+        merge_world_state_updates(
+            current
+                .render_diff(PreviousSectionState::Known(&restored))
+                .1
+        ),
+        vec![
+            namespace_instructions,
+            hint.clone(),
+            ResponseItem::AdditionalTools {
+                id: None,
+                role: "developer".to_string(),
+                tools: Arc::from(vec![original.clone()])
+            }
+        ],
+    );
+
+    // Restoring exec alongside wait shares one hint and still withdraws removed entries.
+    let wait = declaration("wait");
+    let mut wait_only = original.clone();
+    wait_only["tools"] = json!([wait]);
+    let mut with_wait = original.clone();
+    with_wait["tools"].as_array_mut().unwrap().push(wait);
+    let without_entries = TopLevelToolsState::new(
+        /*messages*/ Default::default(),
+        vec![with_wait],
+        /*metrics*/ None,
+    )
+    .unwrap()
+    .with_incremental_exec_tools(Some(make_exec_definitions(Vec::new())));
+    assert_eq!(
+        merge_world_state_updates(
+            without_entries
+                .render_diff(PreviousSectionState::Known(&restored))
+                .1
+        ),
+        vec![
+            hint,
+            item(vec![wait_only]),
+            item(vec![original]),
+            ContextualUserFragment::into(RemovedExecDefinitions {
+                header: ResolvedIncrementalToolMessages::default()
+                    .exec_tools_removed_definitions_header,
+                names: vec!["Tool: tools.a".to_string()],
+            }),
+        ],
+    );
+}
+
+#[test_case::test_case(json!({}), None, None; "bundled")]
+#[test_case::test_case(json!({"exec_tools_update_hint": null, "exec_tools_removed_definitions_header": null}), None, None; "null_fields")]
+#[test_case::test_case(json!({"exec_tools_update_hint": "é".repeat(257), "exec_tools_removed_definitions_header": "Catalog removals:"}), None, Some("Catalog removals:".to_string()); "oversized_update_preserves_removal")]
+#[test_case::test_case(json!({"exec_tools_update_hint": "Catalog update.", "exec_tools_removed_definitions_header": "é".repeat(257)}), Some("Catalog update.".to_string()), None; "oversized_removal_preserves_update")]
+#[test_case::test_case(json!({"exec_tools_update_hint": "é".repeat(256), "exec_tools_removed_definitions_header": "🐈".repeat(128)}), Some("é".repeat(256)), Some("🐈".repeat(128)); "utf8_byte_limit")]
+fn changed_and_added_entries_share_one_update_and_removed_entries_are_withdrawn(
+    overrides: Value,
+    expected_update_hint: Option<String>,
+    expected_removal_header: Option<String>,
+) {
+    let definition = exec_declaration("Shared MCP Types:", "grammar");
+    let original = TopLevelToolsState::new(
+        /*messages*/ Default::default(),
+        vec![definition.clone()],
+        /*metrics*/ None,
+    )
+    .unwrap()
+    .with_incremental_exec_tools(Some(make_exec_definitions(vec![
+        ExecDefinition {
+            key: "Tool: tools.a".to_string(),
+            description: "### a\ndeclare const tools: { a(): Promise<string> };".to_string(),
+        },
+        ExecDefinition {
+            key: "Tool: tools.b".to_string(),
+            description: "### b\ndeclare const tools: { b(): Promise<string> };".to_string(),
+        },
+    ])));
+    let baseline = original
+        .render_diff(PreviousSectionState::Absent)
+        .0
+        .unwrap();
+
+    let mut model = model_info_from_slug("test-model");
+    model.model_messages =
+        Some(serde_json::from_value(json!({"tools": {"incremental_tools": overrides}})).unwrap());
+    let current = TopLevelToolsState::new(
+        ResolvedModelMessages::from_model(&model).incremental_tools(),
+        vec![definition],
+        /*metrics*/ None,
+    )
+    .unwrap()
+    .with_incremental_exec_tools(Some(make_exec_definitions(vec![
+        ExecDefinition {
+            key: "Tool: tools.a".to_string(),
+            description:
+                "### a\nChanged a.\ndeclare const tools: { a(value: number): Promise<number> };"
+                    .to_string(),
+        },
+        ExecDefinition {
+            key: "Tool: tools.c".to_string(),
+            description: "### c\ndeclare const tools: { c(): Promise<boolean> };".to_string(),
+        },
+    ])));
+    let (snapshot, updates) = current.render_diff(PreviousSectionState::Known(&baseline));
+    let defaults = ResolvedIncrementalToolMessages::default();
+    let expected_update_hint = expected_update_hint
+        .as_deref()
+        .unwrap_or(&defaults.exec_tools_update_hint);
+    let expected_removal_header = expected_removal_header
+        .map(Into::into)
+        .unwrap_or(defaults.exec_tools_removed_definitions_header);
+    assert_eq!(
+        merge_world_state_updates(updates),
+        vec![
+            ContextualUserFragment::into(IncrementalToolsUpdate(Cow::Owned(format!(
+                "{expected_update_hint}\n\n## Namespace: functions\n### a\nChanged a.\ndeclare const tools: {{ a(value: number): Promise<number> }};\n\n### c\ndeclare const tools: {{ c(): Promise<boolean> }};",
+            )))),
+            ContextualUserFragment::into(RemovedExecDefinitions {
+                header: expected_removal_header,
+                names: vec!["Tool: tools.b".to_string()],
+            }),
+        ]
+    );
+    assert!(
+        current
+            .render_diff(PreviousSectionState::Known(&snapshot.unwrap()))
+            .1
+            .is_empty()
     );
 }

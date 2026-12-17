@@ -6,6 +6,8 @@
 //! and later resolved through the stored responder.
 //! Explicit MCP elicitation requests can be surfaced by root and non-root agents.
 
+use crate::McpServerKey;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
@@ -27,6 +29,7 @@ use codex_protocol::mcp::ClientMcpExtensions;
 use codex_protocol::mcp::OPENAI_ELICITATION_EXTENSION_ID;
 use codex_protocol::mcp::RequestId as ProtocolRequestId;
 use codex_protocol::mcp_approval_meta::APPROVAL_KIND_KEY;
+use codex_protocol::mcp_approval_meta::APPROVAL_KIND_MCP_TOOL_CALL;
 use codex_protocol::mcp_approval_meta::APPROVAL_KIND_TOOL_SUGGESTION;
 use codex_protocol::mcp_approval_meta::APPROVALS_REVIEWER_KEY;
 use codex_protocol::mcp_approval_meta::STRICT_AUTO_REVIEW_KEY;
@@ -52,9 +55,13 @@ mod user_verification_elicitation;
 
 #[derive(Debug, Clone)]
 pub struct ElicitationReviewRequest {
+    /// Exact registration that sent the request; `server_name` is its configured display name.
+    pub server_key: McpServerKey,
     pub server_name: String,
     pub request_id: RequestId,
     pub elicitation: Elicitation,
+    /// W3C parent carried by the callback, kept separate from the approval payload.
+    pub traceparent: Option<String>,
 }
 
 pub trait ElicitationReviewer: Send + Sync {
@@ -66,25 +73,76 @@ pub trait ElicitationReviewer: Send + Sync {
 
 pub type ElicitationReviewerHandle = Arc<dyn ElicitationReviewer>;
 
+/// How a pending elicitation affects delivery of tool results and turn completion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ElicitationPolicy {
+    /// Hold tool results until the request resolves.
+    BlockToolResults,
+    /// A user steer may release tool results while the turn waits for the decision.
+    KeepTurnOpenOnSteer,
+}
+
+impl ElicitationPolicy {
+    fn for_interaction(
+        config: &McpConfig,
+        server_key: &McpServerKey,
+        request: &ElicitationRequest,
+    ) -> Self {
+        // Only the host-owned Apps server can opt a form or device check into
+        // preservation. Tool permissions must always block delivery.
+        let meta = match request {
+            ElicitationRequest::Form {
+                meta: Some(meta), ..
+            }
+            | ElicitationRequest::UserVerification {
+                meta: Some(meta), ..
+            } => meta,
+            _ => return Self::BlockToolResults,
+        };
+        if meta.get("openai/preserveOnSteer") == Some(&Value::Bool(true))
+            && meta[APPROVAL_KIND_KEY] != APPROVAL_KIND_MCP_TOOL_CALL
+            && server_key.scoped_environment_id().is_none()
+            && config
+                .mcp_server_catalog
+                .server(server_key)
+                .is_some_and(crate::ResolvedMcpServer::is_host_owned_apps)
+        {
+            Self::KeepTurnOpenOnSteer
+        } else {
+            Self::BlockToolResults
+        }
+    }
+}
+
 /// Holds an owner-provided registration while an MCP elicitation is waiting for a response.
 #[derive(Clone)]
 pub struct ElicitationLifecycle {
-    register: Arc<dyn Fn() -> Box<dyn Send + Sync> + Send + Sync>,
+    register: Arc<RegisterElicitation>,
 }
+
+type RegisterElicitation = dyn Fn(ElicitationPolicy) -> Box<dyn Send + Sync> + Send + Sync;
 
 impl ElicitationLifecycle {
     pub fn new<T>(register: impl Fn() -> T + Send + Sync + 'static) -> Self
     where
         T: Send + Sync + 'static,
     {
+        Self::with_policy(move |_| register())
+    }
+
+    /// Register each elicitation with the policy selected by the MCP router.
+    pub fn with_policy<T>(register: impl Fn(ElicitationPolicy) -> T + Send + Sync + 'static) -> Self
+    where
+        T: Send + Sync + 'static,
+    {
         Self {
-            register: Arc::new(move || Box::new(register())),
+            register: Arc::new(move |policy| Box::new(register(policy))),
         }
     }
 
-    fn start(&self) -> ActiveElicitation {
+    fn start(&self, policy: ElicitationPolicy) -> ActiveElicitation {
         ActiveElicitation {
-            _registration: (self.register)(),
+            _registration: (self.register)(policy),
         }
     }
 }
@@ -102,7 +160,6 @@ struct ActiveElicitation {
 pub(crate) struct ElicitationRequestRouter {
     requests: Arc<StdMutex<PendingResponders>>,
     terminal_actions_finished: Arc<tokio::sync::Notify>,
-    auto_deny: Arc<AtomicBool>,
     full_access_form_input_enabled: Arc<AtomicBool>,
 }
 
@@ -242,14 +299,6 @@ impl ElicitationRequestRouter {
         }
     }
 
-    pub(crate) fn auto_deny(&self) -> bool {
-        self.auto_deny.load(Ordering::Relaxed)
-    }
-
-    pub(crate) fn set_auto_deny(&self, auto_deny: bool) {
-        self.auto_deny.store(auto_deny, Ordering::Relaxed);
-    }
-
     pub(crate) fn full_access_form_input_enabled(&self) -> bool {
         self.full_access_form_input_enabled.load(Ordering::Acquire)
     }
@@ -280,9 +329,10 @@ impl ElicitationRequestRouter {
         &self,
         events: Option<Sender<Event>>,
         authority: &ElicitationAuthority,
-        server_name: String,
+        server_key: McpServerKey,
         request: ElicitationRequest,
     ) -> Result<ElicitationResponse> {
+        let server_name = server_key.name().to_owned();
         let Some(events) = events else {
             return Ok(ElicitationResponse {
                 action: ElicitationAction::Decline,
@@ -315,15 +365,17 @@ impl ElicitationRequestRouter {
             RequestId::String(public_request_id.clone().into()),
         );
         let (tx, rx) = oneshot::channel();
-        let _active_elicitation = authority
-            .lifecycle
-            .as_ref()
-            .map(ElicitationLifecycle::start);
+        let _active_elicitation = authority.lifecycle.as_ref().map(|lifecycle| {
+            let policy =
+                ElicitationPolicy::for_interaction(&authority.config, &server_key, &request);
+            lifecycle.start(policy)
+        });
         let event = Event {
             id: "mcp_elicitation_request".to_string(),
             msg: EventMsg::ElicitationRequest(ElicitationRequestEvent {
                 turn_id: None,
                 server_name,
+                environment_id: server_key.scoped_environment_id().map(str::to_owned),
                 id: ProtocolRequestId::String(public_request_id),
                 request,
             }),
@@ -427,6 +479,7 @@ impl ElicitationRequestManager {
 
     pub(crate) fn make_sender(
         &self,
+        server_key: McpServerKey,
         server_name: String,
         tx_event: Option<Sender<Event>>,
         client_mcp_extensions: &ClientMcpExtensions,
@@ -439,12 +492,14 @@ impl ElicitationRequestManager {
             .is_some_and(Value::is_object);
         let router = self.router.clone();
         let authority = self.authority.clone();
-        Box::new(move |id, elicitation| {
+        Box::new(move |id, mut elicitation| {
             let router = router.clone();
             let tx_event = tx_event.clone();
             let server_name = server_name.clone();
+            let server_key = server_key.clone();
             let authority = authority.clone();
             async move {
+                let traceparent = elicitation.take_traceparent();
                 let authority = authority
                     .lock()
                     .ok()
@@ -470,7 +525,7 @@ impl ElicitationRequestManager {
                         router,
                         tx_event,
                         authority,
-                        server_name,
+                        server_key,
                         ElicitationRequest::UserVerification {
                             meta,
                             title,
@@ -480,14 +535,6 @@ impl ElicitationRequestManager {
                     )
                     .await;
                 }
-                if router.auto_deny() {
-                    return Ok(ElicitationResponse {
-                        action: ElicitationAction::Decline,
-                        content: None,
-                        meta: None,
-                    });
-                }
-
                 if elicitation
                     .meta()
                     .and_then(|meta| meta.get(APPROVAL_KIND_KEY))
@@ -515,7 +562,7 @@ impl ElicitationRequestManager {
                     ..
                 } = &authority;
                 let approval_policy = config.approval_policy.value();
-                let Some(permission_profile) = config.permission_profile_for_server(&server_name)
+                let Some(permission_profile) = config.permission_profile_for_server(&server_key)
                 else {
                     return Ok(ElicitationResponse {
                         action: ElicitationAction::Decline,
@@ -538,14 +585,17 @@ impl ElicitationRequestManager {
                         let Some(reviewer) = reviewer.as_ref() else {
                             return Ok(strict_auto_review_decline());
                         };
-                        let _active_elicitation =
-                            lifecycle.as_ref().map(ElicitationLifecycle::start);
+                        let _active_elicitation = lifecycle
+                            .as_ref()
+                            .map(|lifecycle| lifecycle.start(ElicitationPolicy::BlockToolResults));
                         return Ok(
                             match reviewer
                                 .review(ElicitationReviewRequest {
+                                    server_key,
                                     server_name,
                                     request_id: id,
                                     elicitation,
+                                    traceparent,
                                 })
                                 .await
                             {
@@ -621,9 +671,11 @@ impl ElicitationRequestManager {
 
                     if let Some(reviewer) = reviewer {
                         let request = ElicitationReviewRequest {
+                            server_key: server_key.clone(),
                             server_name: server_name.clone(),
                             request_id: id.clone(),
                             elicitation: elicitation.clone(),
+                            traceparent,
                         };
                         if let Some(response) = reviewer.review(request).await? {
                             return Ok(response);
@@ -693,7 +745,7 @@ impl ElicitationRequestManager {
                     },
                 };
                 router
-                    .request_user_interaction(tx_event, &authority, server_name, request)
+                    .request_user_interaction(tx_event, &authority, server_key, request)
                     .await
             }
             .boxed()

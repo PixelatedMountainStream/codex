@@ -67,6 +67,8 @@ impl McpServerContributor<Config> for HostedVerificationServer {
             vec![McpServerContribution::HostedApps {
                 config: Box::new(self.0.clone()),
                 protocol_mode: None,
+                request_hook: None,
+                auth_provider: None,
             }]
         })
     }
@@ -166,6 +168,7 @@ async fn user_verification_mcp_round_trip_requires_proof_in_full_access() -> Res
         caller
             .call_mcp_tool(
                 CODEX_APPS_MCP_SERVER_NAME,
+                /*environment_id*/ None,
                 "verify_action",
                 /*arguments*/ None,
                 /*meta*/ None,
