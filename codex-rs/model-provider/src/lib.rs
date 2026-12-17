@@ -53,7 +53,6 @@ pub use gateway_auth::GatewayAuthManager;
 pub use local_auth::LocalProviderAuth;
 pub use provider::LocalModelsFactory;
 pub use provider::ModelProvider;
-pub use provider::register_local_models_factory;
 pub use provider::ModelProviderFuture;
 pub use provider::ProviderAccountError;
 pub use provider::ProviderAccountResult;
@@ -61,11 +60,14 @@ pub use provider::ProviderAccountState;
 pub use provider::ProviderAuthRecoveryMessages;
 pub use provider::ProviderUnauthorizedRecovery;
 pub use provider::SharedModelProvider;
-pub use provider::{CodecTools, LocalWireCodec, codec_inbound, codec_outbound, register_local_codec};
 pub use provider::create_model_provider;
 pub use provider::create_model_provider_from_local_config;
 pub use provider::provider_uses_first_party_auth_path;
 pub use provider::resolve_api_provider;
+pub use provider::{
+    CodecTools, LocalWireCodec, codec_inbound, codec_outbound, register_local_codec,
+};
+pub use provider::{local_models_manager, register_local_models_factory};
 pub use usage_endpoint::read_provider_usage;
 
 pub use request_preparation::prepare_provider_request;

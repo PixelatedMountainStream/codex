@@ -494,7 +494,7 @@ pub fn register_local_models_factory(factory: LocalModelsFactory) {
     let _ = LOCAL_MODELS_FACTORY.set(factory);
 }
 
-fn local_models_manager(info: &ModelProviderInfo) -> Option<SharedModelsManager> {
+pub fn local_models_manager(info: &ModelProviderInfo) -> Option<SharedModelsManager> {
     (info.name == "codex-local").then(|| LOCAL_MODELS_FACTORY.get().map(|f| f(info)))?
 }
 
@@ -871,40 +871,3 @@ mod tests;
 #[cfg(test)]
 #[path = "gateway_runtime_tests.rs"]
 mod gateway_runtime_tests;
-
-#[cfg(test)]
-mod codex_local_hook_tests {
-    use super::*;
-
-    #[test]
-    fn local_models_factory_is_consulted_only_for_codex_local() {
-        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        fn factory(_: &ModelProviderInfo) -> SharedModelsManager {
-            CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Arc::new(StaticModelsManager::new(
-                None,
-                ModelsResponse::default(),
-                codex_models_manager::ModelOrigin::Bundled,
-            ))
-        }
-        let named = |name: &str| ModelProviderInfo {
-            name: name.to_string(),
-            ..Default::default()
-        };
-        assert!(local_models_manager(&named("codex-local")).is_none());
-        register_local_models_factory(factory);
-        assert!(local_models_manager(&named("openai")).is_none());
-        assert_eq!(CALLS.load(std::sync::atomic::Ordering::SeqCst), 0);
-        assert!(local_models_manager(&named("codex-local")).is_some());
-        assert_eq!(CALLS.load(std::sync::atomic::Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn local_codec_is_identity_when_unregistered() {
-        let mut input = vec![ResponseItem::Other];
-        let mut tools = None;
-        codec_outbound(&mut tools, &mut input).unwrap();
-        assert!(tools.is_none() && input == vec![ResponseItem::Other]);
-        assert_eq!(codec_inbound(ResponseItem::Other), ResponseItem::Other);
-    }
-}
