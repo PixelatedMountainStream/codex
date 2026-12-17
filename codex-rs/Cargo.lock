@@ -4225,7 +4225,6 @@ name = "codex-local-cli"
 version = "0.178.0"
 dependencies = [
  "anyhow",
- "app_test_support",
  "assert_cmd",
  "assert_matches",
  "base64 0.22.1",
@@ -4289,7 +4288,6 @@ dependencies = [
  "codex-utils-redacted-string",
  "codex-websocket-auth",
  "codex-windows-sandbox",
- "core_test_support",
  "crossterm",
  "dirs",
  "filedescriptor",

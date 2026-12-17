@@ -95,6 +95,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Enable Git long paths (Windows)
+        # Upstream's v8 git dependency (rusty_v8 submodules) has paths over 260 chars.
+        if: runner.os == 'Windows'
+        run: git config --global core.longpaths true
       - name: Install toolchain from rust-toolchain.toml
         run: |
           set -euo pipefail
